@@ -39,7 +39,7 @@ export default function ClientRoot({ children }: { children: ReactNode }) {
           <Sidebar role={role} />
           <div className="flex flex-col flex-1 min-w-0 overflow-hidden relative">
             <Header role={role} />
-            <main className="flex-1 overflow-y-auto overflow-x-hidden bg-gray-50 overscroll-contain">
+            <main className="flex-1 overflow-y-auto overflow-x-hidden bg-gray-50">
               <div className="min-h-full flex flex-col">
                 <div className="flex-1 p-4 sm:p-6 lg:p-8 min-w-0">
                   {children}
@@ -50,9 +50,9 @@ export default function ClientRoot({ children }: { children: ReactNode }) {
           </div>
         </div>
       ) : (
-        <div className="min-h-screen w-full overflow-x-hidden flex flex-col">
+        <div className="min-h-screen w-full overflow-x-clip flex flex-col">
           <Header role="guest" />
-          <div className="flex-1 pt-16 w-full overflow-x-hidden">
+          <div className="flex-1 pt-16 w-full overflow-x-clip">
             {children}
           </div>
         </div>

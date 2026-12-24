@@ -2,17 +2,17 @@
 @tailwind components;
 @tailwind utilities;
 
-html,
-body {
+html {
   width: 100%;
-  max-width: 100%;
-  overflow-x: hidden;
-  overscroll-behavior: none;
-  scroll-behavior: smooth;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
 }
 
 body {
-  position: relative;
+  width: 100%;
+  min-height: 100%;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
   margin: 0;
   padding: 0;
 }

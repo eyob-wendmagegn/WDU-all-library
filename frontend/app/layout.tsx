@@ -17,8 +17,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className="overflow-x-hidden">
-      <body className={`${inter.className} overflow-x-hidden antialiased`}>
+    <html lang="en" className="overflow-x-clip">
+      <body className={`${inter.className} overflow-x-clip antialiased`}>
         <ClientRoot>{children}</ClientRoot>
       </body>
     </html>

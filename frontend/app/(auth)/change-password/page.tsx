@@ -98,7 +98,7 @@ export default function ChangePassword() {
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] w-full flex items-center justify-center relative overflow-hidden px-4 py-6">
+    <div className="min-h-[calc(100vh-4rem)] w-full flex items-center justify-center relative overflow-x-clip px-4 py-6">
       <AuthBackground />
 
       <div className="relative z-10 w-full max-w-sm mx-auto">

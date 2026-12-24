@@ -293,7 +293,7 @@ export default function NormalLogin() {
   );
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] w-full flex items-center justify-center px-4 py-6 relative overflow-hidden">
+    <div className="min-h-[calc(100vh-4rem)] w-full flex items-center justify-center px-4 py-6 relative overflow-x-clip">
       <AuthBackground />
 
       <div className="relative z-10 w-full max-w-sm mx-auto">

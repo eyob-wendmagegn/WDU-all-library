@@ -162,7 +162,7 @@ export default function Home() {
   ];
 
   return (
-    <div className="relative flex flex-col w-full overflow-x-hidden">
+    <div className="relative flex flex-col w-full overflow-x-clip">
       {/* FIXED ANIMATED BACKGROUND */}
       <div className="fixed inset-0 -z-10 overflow-hidden pointer-events-none">
         <div className="absolute inset-0 bg-gradient-to-br from-slate-950 via-blue-950 to-slate-900" />
@@ -205,10 +205,7 @@ export default function Home() {
             transition={{ duration: 0.55, ease: 'easeOut' }}
             className="lg:col-span-7 space-y-4 text-left"
           >
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-400/30 text-cyan-300 text-xs font-medium backdrop-blur-sm">
-              <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-              <span>Digital Library Portal</span>
-            </div>
+            
 
             <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold text-white leading-[1.1] tracking-tight">
               {tx('woldiaUniversity', 'Woldia University')}
