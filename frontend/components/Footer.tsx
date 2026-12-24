@@ -76,7 +76,7 @@ export default function Footer() {
             </li>
             <li className="flex flex-col gap-1">
               <span className="text-cyan-400 font-medium">{t('telegram')}:</span>
-              <a href="http://localhost:5000/api/telegram" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors flex items-center gap-2">
+              <a href={`${(process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api').replace(/\/$/, '')}/telegram`} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors flex items-center gap-2">
                 <FaTelegram className="text-lg" />
                 <span>{t('joinGroup')}</span>
               </a>
