@@ -72,7 +72,7 @@ app.get('/', (req, res) => {
     <div style="text-align: center; margin-top: 50px; font-family: Arial;">
       <h1>📚 Woldia University Library System</h1>
       <p>Backend is running successfully</p>
-      <p>Database: libDB2</p>
+      <p>Database: Neon PostgreSQL</p>
       <p>Admin ID: <strong>000000</strong></p>
     </div>
   `);

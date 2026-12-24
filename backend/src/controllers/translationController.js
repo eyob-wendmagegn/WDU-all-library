@@ -1234,18 +1234,29 @@ export const getTranslations = async (req, res) => {
     }
 
     const db = await connectDB();
-    const coll = db.collection('translations');
+    const existingRes = await db.query(
+      'SELECT data FROM translations WHERE lang = $1 LIMIT 1',
+      [lang]
+    );
 
-    let doc = await coll.findOne({ lang });
-    if (!doc) {
-      const defaultData = DEFAULT_TRANSLATIONS.find(t => t.lang === lang);
-      if (defaultData) await coll.insertOne(defaultData);
-      doc = defaultData;
+    let data = existingRes.rows[0]?.data;
+    if (!data) {
+      const defaultData = DEFAULT_TRANSLATIONS.find((t) => t.lang === lang);
+      if (defaultData) {
+        const name = lang === 'en' ? 'English' : 'Amharic';
+        await db.query(
+          `INSERT INTO translations (lang, name, data, created_at, updated_at)
+           VALUES ($1, $2, $3::jsonb, NOW(), NOW())
+           ON CONFLICT (lang) DO NOTHING`,
+          [lang, name, JSON.stringify(defaultData.data)]
+        );
+        data = defaultData.data;
+      }
     }
 
-    if (!doc) return res.status(404).json({ message: 'Language not found' });
+    if (!data) return res.status(404).json({ message: 'Language not found' });
 
-    res.json(doc.data);
+    res.json(data);
   } catch (err) {
     console.error('Translation error:', err);
     res.status(500).json({ message: 'Server error' });

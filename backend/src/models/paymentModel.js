@@ -1,23 +1,12 @@
 // models/paymentModel.js
 import { v4 as uuidv4 } from 'uuid';
-import { ObjectId } from 'mongodb';
+import { isValidUUID, mapBorrow, mapPayment } from '../utils/mappers.js';
 
-/**
- * Payment Model
- * Contains all database queries for payment operations
- * This follows the same structure as your existing code
- */
 export class PaymentModel {
   constructor(db) {
     this.db = db;
-    this.collection = db.collection('payments');
-    this.borrowsCollection = db.collection('borrows');
-    this.booksCollection = db.collection('books');
   }
 
-  /**
-   * Helper: Calculate fine based on due date
-   */
   calculateFine(dueDate) {
     const now = new Date();
     const due = new Date(dueDate);
@@ -26,523 +15,336 @@ export class PaymentModel {
     return daysLate * 10;
   }
 
-  /**
-   * Get fine for active borrow
-   */
   async getFine(userId, username) {
-    if (!userId || !username) {
-      throw new Error('userId & username required');
-    }
+    if (!userId || !username) throw new Error('userId & username required');
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND username = $2 AND returned_at IS NULL LIMIT 1`,
+      [userId, username]
+    );
+    const borrow = res.rows[0];
+    if (!borrow) return { fine: 0, borrowId: null, borrow: null };
 
-    const borrow = await this.borrowsCollection.findOne({
-      userId,
-      username,
-      returnedAt: null,
-    });
-
-    if (!borrow) {
-      return { fine: 0, borrowId: null, borrow: null };
-    }
-
-    const fine = this.calculateFine(borrow.dueDate);
     return {
-      fine,
-      borrowId: borrow._id.toString(),
+      fine: this.calculateFine(borrow.due_date),
+      borrowId: borrow._id,
       borrow: {
-        bookId: borrow.bookId,
-        bookName: borrow.bookName,
-        bookTitle: borrow.bookTitle,
-        dueDate: borrow.dueDate,
-        borrowedAt: borrow.borrowedAt
-      }
+        bookId: borrow.book_id,
+        bookName: borrow.book_name,
+        bookTitle: borrow.book_title,
+        dueDate: borrow.due_date,
+        borrowedAt: borrow.borrowed_at,
+      },
     };
   }
 
-  /**
-   * Initialize payment
-   */
   async initPayment(userId, username, amount, borrowId, method = 'chapa') {
-    if (!amount || amount <= 0 || !borrowId) {
-      throw new Error('Invalid request parameters');
-    }
+    if (!amount || amount <= 0 || !borrowId) throw new Error('Invalid request parameters');
+    if (!isValidUUID(borrowId)) throw new Error('Invalid borrowId format');
 
     const tx_ref = `fine-${uuidv4()}`;
-
-    const paymentData = {
-      userId,
-      username,
-      amount,
-      borrowId,
-      tx_ref,
-      method,
-      status: 'pending',
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-
-    const result = await this.collection.insertOne(paymentData);
-    return { ...paymentData, _id: result.insertedId };
+    const res = await this.db.query(
+      `INSERT INTO payments (user_id, username, amount, borrow_id, tx_ref, method, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'pending', NOW(), NOW())
+       RETURNING *`,
+      [userId, username, Number(amount), borrowId, tx_ref, method]
+    );
+    return mapPayment(res.rows[0]);
   }
 
-  /**
-   * Verify payment (webhook handler)
-   */
   async verifyPayment(tx_ref, status) {
-    if (!tx_ref) {
-      throw new Error('tx_ref missing');
-    }
+    if (!tx_ref) throw new Error('tx_ref missing');
 
-    // Find and update payment
-    const payment = await this.collection.findOneAndUpdate(
-      { tx_ref },
-      { 
-        $set: { 
-          status: status === 'success' ? 'completed' : 'failed',
-          updatedAt: new Date()
-        } 
-      },
-      { returnDocument: 'after' }
+    const paymentStatus = status === 'success' ? 'completed' : 'failed';
+    const paymentRes = await this.db.query(
+      `UPDATE payments SET status = $1, updated_at = NOW() WHERE tx_ref = $2 RETURNING *`,
+      [paymentStatus, tx_ref]
     );
-
-    if (!payment.value) {
-      throw new Error('Payment not found');
-    }
+    const paymentRow = paymentRes.rows[0];
+    if (!paymentRow) throw new Error('Payment not found');
 
     const result = {
-      payment: payment.value,
+      payment: mapPayment(paymentRow),
       borrowUpdated: false,
-      bookUpdated: false
+      bookUpdated: false,
     };
 
-    if (status === 'success') {
-      // Update borrow record
-      const borrowUpdate = await this.borrowsCollection.findOneAndUpdate(
-        { _id: new ObjectId(payment.value.borrowId) },
-        {
-          $set: {
-            fine: 0,
-            returnedAt: new Date(),
-            status: 'returned',
-            updatedAt: new Date()
-          },
-        },
-        { returnDocument: 'after' }
+    if (status === 'success' && paymentRow.borrow_id) {
+      const borrowRes = await this.db.query(
+        `UPDATE borrows
+         SET fine = 0, returned_at = NOW(), status = 'returned', updated_at = NOW()
+         WHERE _id = $1
+         RETURNING *`,
+        [paymentRow.borrow_id]
       );
-
-      if (borrowUpdate.value) {
+      if (borrowRes.rowCount > 0) {
         result.borrowUpdated = true;
-        
-        // Return book copy to inventory
-        const bookUpdate = await this.booksCollection.updateOne(
-          { id: borrowUpdate.value.bookId },
-          { $inc: { copies: 1 } }
-        );
-
-        result.bookUpdated = bookUpdate.modifiedCount > 0;
+        const bookId = borrowRes.rows[0].book_id;
+        if (bookId) {
+          const bookRes = await this.db.query(
+            'UPDATE books SET copies = copies + 1, updated_at = NOW() WHERE id = $1',
+            [bookId]
+          );
+          result.bookUpdated = bookRes.rowCount > 0;
+        }
       }
     }
 
     return result;
   }
 
-  /**
-   * Initialize Telebirr payment
-   */
   async initTelebirrPayment(userId, username, amount, borrowId, mobile) {
-    if (!amount || amount <= 0 || !borrowId || !mobile) {
-      throw new Error('All fields required');
-    }
-
-    if (!mobile.match(/^09\d{8}$/)) {
-      throw new Error('Invalid mobile (09.......)');
-    }
+    if (!amount || amount <= 0 || !borrowId || !mobile) throw new Error('All fields required');
+    if (!mobile.match(/^09\d{8}$/)) throw new Error('Invalid mobile (09.......)');
+    if (!isValidUUID(borrowId)) throw new Error('Invalid borrowId format');
 
     const tx_ref = `telebirr-${uuidv4()}`;
 
-    // Create payment record
-    const paymentData = {
-      userId,
-      username,
-      amount: Number(amount),
-      borrowId,
-      mobile,
-      tx_ref,
-      method: 'telebirr',
-      status: 'completed',
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
+    const borrowRes = await this.db.query(
+      `UPDATE borrows
+       SET fine = 0, returned_at = NOW(), status = 'returned', updated_at = NOW()
+       WHERE _id = $1 AND user_id = $2
+       RETURNING *`,
+      [borrowId, userId]
+    );
+    if (borrowRes.rowCount === 0) throw new Error('Borrow record not found');
+    const borrowRow = borrowRes.rows[0];
 
-    const paymentResult = await this.collection.insertOne(paymentData);
-    const payment = { ...paymentData, _id: paymentResult.insertedId };
-
-    // Update borrow record
-    const borrowUpdate = await this.borrowsCollection.findOneAndUpdate(
-      { _id: new ObjectId(borrowId), userId: userId },
-      {
-        $set: {
-          fine: 0,
-          returnedAt: new Date(),
-          status: 'returned',
-          updatedAt: new Date()
-        },
-      },
-      { returnDocument: 'after' }
+    const paymentRes = await this.db.query(
+      `INSERT INTO payments (user_id, username, amount, borrow_id, mobile, tx_ref, method, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'telebirr', 'completed', NOW(), NOW())
+       RETURNING *`,
+      [userId, username, Number(amount), borrowId, mobile, tx_ref]
     );
 
-    if (!borrowUpdate.value) {
-      throw new Error('Borrow record not found');
-    }
-
-    // Return book copy to inventory
-    const bookUpdate = await this.booksCollection.updateOne(
-      { id: borrowUpdate.value.bookId },
-      { $inc: { copies: 1 } }
-    );
+    const bookRes = borrowRow.book_id
+      ? await this.db.query('UPDATE books SET copies = copies + 1, updated_at = NOW() WHERE id = $1', [borrowRow.book_id])
+      : { rowCount: 0 };
 
     return {
       success: true,
-      payment,
-      borrow: borrowUpdate.value,
-      bookUpdated: bookUpdate.modifiedCount > 0,
-      tx_ref
+      payment: mapPayment(paymentRes.rows[0]),
+      borrow: mapBorrow(borrowRow),
+      bookUpdated: bookRes.rowCount > 0,
+      tx_ref,
     };
   }
 
-  /**
-   * Get payment by ID
-   */
   async getById(paymentId) {
-    if (!ObjectId.isValid(paymentId)) {
-      return null;
-    }
-
-    return await this.collection.findOne({ _id: new ObjectId(paymentId) });
+    if (!isValidUUID(paymentId)) return null;
+    const res = await this.db.query('SELECT * FROM payments WHERE _id = $1 LIMIT 1', [paymentId]);
+    return mapPayment(res.rows[0]);
   }
 
-  /**
-   * Get payment by transaction reference
-   */
   async getByTxRef(tx_ref) {
-    return await this.collection.findOne({ tx_ref });
+    const res = await this.db.query('SELECT * FROM payments WHERE tx_ref = $1 LIMIT 1', [tx_ref]);
+    return mapPayment(res.rows[0]);
   }
 
-  /**
-   * Get user payments
-   */
   async getUserPayments(userId, page = 1, limit = 10) {
-    const query = { userId };
-
-    const payments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      payments,
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit)
-    };
-  }
-
-  /**
-   * Get all payments with filters
-   */
-  async getAllPayments({ page = 1, limit = 10, search = '', status, method, startDate, endDate }) {
-    const query = {};
-
-    // Search filter
-    if (search) {
-      query.$or = [
-        { userId: { $regex: search, $options: 'i' } },
-        { username: { $regex: search, $options: 'i' } },
-        { tx_ref: { $regex: search, $options: 'i' } },
-        { mobile: { $regex: search, $options: 'i' } }
-      ];
-    }
-
-    // Status filter
-    if (status) {
-      query.status = status;
-    }
-
-    // Method filter
-    if (method) {
-      query.method = method;
-    }
-
-    // Date range filter
-    if (startDate || endDate) {
-      query.createdAt = {};
-      if (startDate) {
-        query.createdAt.$gte = new Date(startDate);
-      }
-      if (endDate) {
-        query.createdAt.$lte = new Date(endDate);
-      }
-    }
-
-    const payments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      payments,
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit)
-    };
-  }
-
-  /**
-   * Get payment statistics
-   */
-  async getStatistics() {
-    const totalPayments = await this.collection.countDocuments();
-    
-    const totalAmount = await this.collection.aggregate([
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]).toArray();
-
-    const byStatus = await this.collection.aggregate([
-      { $group: { _id: '$status', count: { $sum: 1 }, totalAmount: { $sum: '$amount' } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
-
-    const byMethod = await this.collection.aggregate([
-      { $group: { _id: '$method', count: { $sum: 1 }, totalAmount: { $sum: '$amount' } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
-
-    const dailyStats = await this.collection.aggregate([
-      {
-        $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
-          count: { $sum: 1 },
-          totalAmount: { $sum: '$amount' }
-        }
-      },
-      { $sort: { _id: -1 } },
-      { $limit: 7 }
-    ]).toArray();
-
-    const recentPayments = await this.collection
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .toArray();
-
-    return {
-      totalPayments,
-      totalAmount: totalAmount[0]?.total || 0,
-      byStatus,
-      byMethod,
-      dailyStats,
-      recentPayments,
-      lastUpdated: new Date()
-    };
-  }
-
-  /**
-   * Update payment status
-   */
-  async updatePaymentStatus(paymentId, status, notes = '') {
-    if (!ObjectId.isValid(paymentId)) {
-      return { success: false, error: 'Invalid payment ID' };
-    }
-
-    const result = await this.collection.updateOne(
-      { _id: new ObjectId(paymentId) },
-      { 
-        $set: { 
-          status,
-          notes,
-          updatedAt: new Date()
-        } 
-      }
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM payments WHERE user_id = $1', [userId]);
+    const total = countRes.rows[0].total;
+    const listRes = await this.db.query(
+      'SELECT * FROM payments WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [userId, limit, offset]
     );
-
     return {
-      success: result.matchedCount > 0,
-      modifiedCount: result.modifiedCount,
-      matchedCount: result.matchedCount
-    };
-  }
-
-  /**
-   * Get payments by borrow ID
-   */
-  async getPaymentsByBorrowId(borrowId) {
-    return await this.collection
-      .find({ borrowId })
-      .sort({ createdAt: -1 })
-      .toArray();
-  }
-
-  /**
-   * Check if payment exists for borrow
-   */
-  async hasPaymentForBorrow(borrowId) {
-    const count = await this.collection.countDocuments({ 
-      borrowId, 
-      status: 'completed' 
-    });
-    return count > 0;
-  }
-
-  /**
-   * Get successful payments
-   */
-  async getSuccessfulPayments(page = 1, limit = 10) {
-    const query = { status: 'completed' };
-
-    const payments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      payments,
-      total,
-      page,
-      limit
-    };
-  }
-
-  /**
-   * Delete payment
-   */
-  async deletePayment(paymentId) {
-    if (!ObjectId.isValid(paymentId)) {
-      return { success: false, error: 'Invalid payment ID' };
-    }
-
-    const result = await this.collection.deleteOne({ 
-      _id: new ObjectId(paymentId) 
-    });
-
-    return {
-      success: result.deletedCount > 0,
-      deletedCount: result.deletedCount
-    };
-  }
-
-  /**
-   * Search payments with advanced filters
-   */
-  async searchPayments(searchTerm, filters = {}, page = 1, limit = 10) {
-    const query = {};
-
-    // Text search
-    if (searchTerm) {
-      query.$or = [
-        { userId: { $regex: searchTerm, $options: 'i' } },
-        { username: { $regex: searchTerm, $options: 'i' } },
-        { tx_ref: { $regex: searchTerm, $options: 'i' } },
-        { mobile: { $regex: searchTerm, $options: 'i' } }
-      ];
-    }
-
-    // Additional filters
-    if (filters.status) {
-      query.status = filters.status;
-    }
-
-    if (filters.method) {
-      query.method = filters.method;
-    }
-
-    if (filters.minAmount || filters.maxAmount) {
-      query.amount = {};
-      if (filters.minAmount) {
-        query.amount.$gte = Number(filters.minAmount);
-      }
-      if (filters.maxAmount) {
-        query.amount.$lte = Number(filters.maxAmount);
-      }
-    }
-
-    if (filters.startDate || filters.endDate) {
-      query.createdAt = {};
-      if (filters.startDate) {
-        query.createdAt.$gte = new Date(filters.startDate);
-      }
-      if (filters.endDate) {
-        query.createdAt.$lte = new Date(filters.endDate);
-      }
-    }
-
-    const payments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      payments,
+      payments: listRes.rows.map(mapPayment),
       total,
       page,
       limit,
-      filters
+      totalPages: Math.ceil(total / limit),
     };
   }
 
-  /**
-   * Get total revenue by period
-   */
-  async getRevenueByPeriod(startDate, endDate) {
-    const query = {
-      status: 'completed',
-      createdAt: {
-        $gte: new Date(startDate),
-        $lte: new Date(endDate)
-      }
+  async getAllPayments({ page = 1, limit = 10, search = '', status, method, startDate, endDate }) {
+    const conditions = [];
+    const params = [];
+
+    if (search) {
+      params.push(`%${search}%`);
+      const i = params.length;
+      conditions.push(`(COALESCE(user_id, '') ILIKE $${i} OR username ILIKE $${i} OR tx_ref ILIKE $${i} OR COALESCE(mobile, '') ILIKE $${i})`);
+    }
+    if (status) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (method) {
+      params.push(method);
+      conditions.push(`method = $${params.length}`);
+    }
+    if (startDate) {
+      params.push(new Date(startDate));
+      conditions.push(`created_at >= $${params.length}`);
+    }
+    if (endDate) {
+      params.push(new Date(endDate));
+      conditions.push(`created_at <= $${params.length}`);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM payments ${where}`, params);
+    const total = countRes.rows[0].total;
+    const listRes = await this.db.query(
+      `SELECT * FROM payments ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
+    return {
+      payments: listRes.rows.map(mapPayment),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
     };
+  }
 
-    const payments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .toArray();
+  async getStatistics() {
+    const [totalRes, amountRes, byStatusRes, byMethodRes, dailyRes, recentRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM payments'),
+      this.db.query('SELECT COALESCE(SUM(amount), 0)::float AS total FROM payments'),
+      this.db.query(
+        `SELECT status AS _id, COUNT(*)::int AS count, COALESCE(SUM(amount), 0)::float AS "totalAmount"
+         FROM payments GROUP BY status ORDER BY count DESC`
+      ),
+      this.db.query(
+        `SELECT method AS _id, COUNT(*)::int AS count, COALESCE(SUM(amount), 0)::float AS "totalAmount"
+         FROM payments GROUP BY method ORDER BY count DESC`
+      ),
+      this.db.query(
+        `SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS _id,
+                COUNT(*)::int AS count,
+                COALESCE(SUM(amount), 0)::float AS "totalAmount"
+         FROM payments GROUP BY _id ORDER BY _id DESC LIMIT 7`
+      ),
+      this.db.query('SELECT * FROM payments ORDER BY created_at DESC LIMIT 5'),
+    ]);
 
-    const totalAmount = payments.reduce((sum, payment) => sum + payment.amount, 0);
-    const count = payments.length;
+    return {
+      totalPayments: totalRes.rows[0].count,
+      totalAmount: Number(amountRes.rows[0].total || 0),
+      byStatus: byStatusRes.rows,
+      byMethod: byMethodRes.rows,
+      dailyStats: dailyRes.rows,
+      recentPayments: recentRes.rows.map(mapPayment),
+      lastUpdated: new Date(),
+    };
+  }
 
+  async updatePaymentStatus(paymentId, status, notes = '') {
+    if (!isValidUUID(paymentId)) return { success: false, error: 'Invalid payment ID' };
+    const res = await this.db.query(
+      'UPDATE payments SET status = $1, notes = $2, updated_at = NOW() WHERE _id = $3',
+      [status, notes, paymentId]
+    );
+    return { success: res.rowCount > 0, modifiedCount: res.rowCount, matchedCount: res.rowCount };
+  }
+
+  async getPaymentsByBorrowId(borrowId) {
+    if (!isValidUUID(borrowId)) return [];
+    const res = await this.db.query(
+      'SELECT * FROM payments WHERE borrow_id = $1 ORDER BY created_at DESC',
+      [borrowId]
+    );
+    return res.rows.map(mapPayment);
+  }
+
+  async hasPaymentForBorrow(borrowId) {
+    if (!isValidUUID(borrowId)) return false;
+    const res = await this.db.query(
+      `SELECT 1 FROM payments WHERE borrow_id = $1 AND status = 'completed' LIMIT 1`,
+      [borrowId]
+    );
+    return res.rowCount > 0;
+  }
+
+  async getSuccessfulPayments(page = 1, limit = 10) {
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM payments WHERE status = 'completed'`);
+    const listRes = await this.db.query(
+      `SELECT * FROM payments WHERE status = 'completed' ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+    return { payments: listRes.rows.map(mapPayment), total: countRes.rows[0].total, page, limit };
+  }
+
+  async deletePayment(paymentId) {
+    if (!isValidUUID(paymentId)) return { success: false, error: 'Invalid payment ID' };
+    const res = await this.db.query('DELETE FROM payments WHERE _id = $1', [paymentId]);
+    return { success: res.rowCount > 0, deletedCount: res.rowCount };
+  }
+
+  async searchPayments(searchTerm, filters = {}, page = 1, limit = 10) {
+    const conditions = [];
+    const params = [];
+
+    if (searchTerm) {
+      params.push(`%${searchTerm}%`);
+      const i = params.length;
+      conditions.push(`(COALESCE(user_id, '') ILIKE $${i} OR username ILIKE $${i} OR tx_ref ILIKE $${i} OR COALESCE(mobile, '') ILIKE $${i})`);
+    }
+    if (filters.status) {
+      params.push(filters.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (filters.method) {
+      params.push(filters.method);
+      conditions.push(`method = $${params.length}`);
+    }
+    if (filters.minAmount !== undefined) {
+      params.push(Number(filters.minAmount));
+      conditions.push(`amount >= $${params.length}`);
+    }
+    if (filters.maxAmount !== undefined) {
+      params.push(Number(filters.maxAmount));
+      conditions.push(`amount <= $${params.length}`);
+    }
+    if (filters.startDate) {
+      params.push(new Date(filters.startDate));
+      conditions.push(`created_at >= $${params.length}`);
+    }
+    if (filters.endDate) {
+      params.push(new Date(filters.endDate));
+      conditions.push(`created_at <= $${params.length}`);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM payments ${where}`, params);
+    const listRes = await this.db.query(
+      `SELECT * FROM payments ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
+    return {
+      payments: listRes.rows.map(mapPayment),
+      total: countRes.rows[0].total,
+      page,
+      limit,
+      filters,
+    };
+  }
+
+  async getRevenueByPeriod(startDate, endDate) {
+    const res = await this.db.query(
+      `SELECT * FROM payments
+       WHERE status = 'completed' AND created_at >= $1 AND created_at <= $2
+       ORDER BY created_at DESC`,
+      [new Date(startDate), new Date(endDate)]
+    );
+    const payments = res.rows.map(mapPayment);
+    const totalAmount = payments.reduce((sum, p) => sum + p.amount, 0);
     return {
       period: { startDate, endDate },
       totalAmount,
-      count,
-      payments
+      count: payments.length,
+      payments,
     };
   }
 }
 
-/**
- * Initialize and export the PaymentModel instance
- */
 export function initPaymentModel(db) {
   return new PaymentModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default PaymentModel;

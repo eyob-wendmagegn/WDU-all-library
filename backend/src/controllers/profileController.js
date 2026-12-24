@@ -1,80 +1,56 @@
 // src/controllers/profileController.js
 import { connectDB } from '../config/db.js';
+import { mapProfile } from '../utils/mappers.js';
 
 // Get user profile
 export const getProfile = async (req, res) => {
   try {
     const { userId } = req.params;
-    
-    console.log('Getting profile for userId:', userId);
-    
     const db = await connectDB();
-    
-    // Find user by id (this is what your auth returns)
-    let user = await db.collection('users').findOne({ id: userId });
-    
-    // If not found by id, try by username
+
+    let userRes = await db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    let user = userRes.rows[0];
+
     if (!user) {
-      user = await db.collection('users').findOne({ username: userId });
+      userRes = await db.query('SELECT * FROM users WHERE username = $1 LIMIT 1', [userId]);
+      user = userRes.rows[0];
     }
-    
+
     if (!user) {
-      console.log('User not found in users collection');
-      return res.status(404).json({ 
+      return res.status(404).json({
         success: false,
-        message: 'User not found' 
+        message: 'User not found',
       });
     }
-    
-    console.log('Found user:', { 
-      id: user.id, 
-      username: user.username, 
-      name: user.name 
-    });
-    
-    // Get user's name and extract first letter
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    console.log('User name:', userName, 'Initial:', defaultInitial);
-    
-    // Check if user has a saved profile image
-    const profile = await db.collection('profiles').findOne({ userId: user.id });
-    
-    console.log('Profile from DB:', profile ? 'Found' : 'Not found');
-    
-    let profileData = {
+
+    const profileRes = await db.query(
+      'SELECT * FROM profiles WHERE user_id = $1 LIMIT 1',
+      [user.id]
+    );
+    const profile = profileRes.rows[0];
+
+    const profileData = {
       userId: user.id,
       username: user.username || 'User',
       name: userName,
-      profileImage: null,
+      profileImage: profile?.profile_image || null,
       defaultInitial,
-      hasCustomImage: false
+      hasCustomImage: Boolean(profile?.profile_image),
     };
-    
-    if (profile && profile.profileImage) {
-      profileData.profileImage = profile.profileImage;
-      profileData.hasCustomImage = true;
-    }
-    
-    console.log('Returning profile data');
-    
+
     res.json({
       success: true,
-      profile: profileData
+      profile: profileData,
     });
   } catch (error) {
     console.error('Get profile error:', error);
-    res.status(500).json({ 
+    res.status(500).json({
       success: false,
-      message: 'Server error', 
-      error: error.message 
+      message: 'Server error',
+      error: error.message,
     });
   }
 };
@@ -84,133 +60,90 @@ export const updateProfileImage = async (req, res) => {
   try {
     const { userId } = req.params;
     let { profileImage } = req.body;
-    
-    console.log('Updating profile image for userId:', userId);
-    console.log('Image data received, length:', profileImage ? profileImage.length : 0);
-    
+
     if (!profileImage) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         success: false,
-        message: 'Profile image is required' 
+        message: 'Profile image is required',
       });
     }
-    
-    // 4.5MB FOR BASE64 (3MB original ≈ 4MB base64 + buffer)
-    const maxBase64Length = 4.5 * 1024 * 1024; // ~4.5MB base64 ≈ 3.4MB actual image
-    
+
+    const maxBase64Length = 4.5 * 1024 * 1024;
     if (profileImage.length > maxBase64Length) {
-      console.log('Image too large:', profileImage.length, 'bytes');
       const sizeInMB = (profileImage.length / (1024 * 1024)).toFixed(2);
-      return res.status(400).json({ 
+      return res.status(400).json({
         success: false,
-        message: `Image is too large (${sizeInMB}MB). Must be less than 3MB. Please choose a smaller image.` 
+        message: `Image is too large (${sizeInMB}MB). Must be less than 3MB. Please choose a smaller image.`,
       });
     }
-    
-    console.log('Image size OK:', profileImage.length, 'bytes');
-    
-    // Flexible base64 validation - accept various formats
+
     const base64ImageRegex = /^data:image\/(jpeg|jpg|png|gif|webp|bmp|svg\+xml);base64,/i;
     const anyBase64Regex = /^data:[^;]+;base64,/i;
     const pureBase64Regex = /^[A-Za-z0-9+/=]+$/;
-    
+
     let isValidFormat = false;
-    
     if (base64ImageRegex.test(profileImage)) {
-      console.log('Valid image base64 format detected');
       isValidFormat = true;
     } else if (anyBase64Regex.test(profileImage)) {
-      // Might be other format like data:image/jpg;base64, (without proper subtype)
-      console.log('Base64 with data URL detected, accepting it');
       isValidFormat = true;
-      
-      // Try to normalize it if it's a common image format
       if (profileImage.includes('data:image/jpg;base64,')) {
         profileImage = profileImage.replace('data:image/jpg;base64,', 'data:image/jpeg;base64,');
       }
     } else if (pureBase64Regex.test(profileImage.replace(/\s/g, ''))) {
-      // Pure base64 without data URL prefix
-      console.log('Pure base64 detected, adding data URL prefix');
       profileImage = 'data:image/png;base64,' + profileImage;
       isValidFormat = true;
     } else {
-      console.error('Invalid image format');
-      // Log first 50 chars for debugging
-      console.log('First 50 chars:', profileImage.substring(0, 50));
-      
-      return res.status(400).json({ 
+      return res.status(400).json({
         success: false,
-        message: 'Invalid image format. Please use JPG, PNG, GIF, WEBP, or BMP format.' 
+        message: 'Invalid image format. Please use JPG, PNG, GIF, WEBP, or BMP format.',
       });
     }
-    
+
     if (!isValidFormat) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         success: false,
-        message: 'Invalid image data format' 
+        message: 'Invalid image data format',
       });
     }
-    
+
     const db = await connectDB();
-    
-    // Get user info
-    const user = await db.collection('users').findOne({ id: userId });
+    const userRes = await db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const user = userRes.rows[0];
     if (!user) {
-      return res.status(404).json({ 
+      return res.status(404).json({
         success: false,
-        message: 'User not found' 
+        message: 'User not found',
       });
     }
-    
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Check if profile exists
-    const existingProfile = await db.collection('profiles').findOne({ userId: user.id });
-    
-    const profileData = {
-      userId: user.id,
-      username: user.username || 'User',
-      name: userName,
-      profileImage: profileImage,
-      defaultInitial,
-      hasCustomImage: true,
-      updatedAt: new Date()
-    };
-    
-    if (existingProfile) {
-      // Update existing profile
-      await db.collection('profiles').updateOne(
-        { userId: user.id },
-        { $set: profileData }
-      );
-      console.log('Updated profile image for user:', userName);
-    } else {
-      // Create new profile
-      profileData.createdAt = new Date();
-      await db.collection('profiles').insertOne(profileData);
-      console.log('Created new profile with image for user:', userName);
-    }
-    
-    console.log('Profile image updated successfully');
-    
+
+    const upsertRes = await db.query(
+      `INSERT INTO profiles (user_id, username, name, profile_image, default_initial, has_custom_image, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, TRUE, NOW(), NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET username = EXCLUDED.username,
+           name = EXCLUDED.name,
+           profile_image = EXCLUDED.profile_image,
+           default_initial = EXCLUDED.default_initial,
+           has_custom_image = TRUE,
+           updated_at = NOW()
+       RETURNING *`,
+      [user.id, user.username || 'User', userName, profileImage, defaultInitial]
+    );
+
     res.json({
       success: true,
       message: 'Profile image updated successfully',
-      profile: profileData
+      profile: mapProfile(upsertRes.rows[0]),
     });
   } catch (error) {
     console.error('Update profile image error:', error);
-    res.status(500).json({ 
+    res.status(500).json({
       success: false,
-      message: 'Server error while updating profile image', 
-      error: error.message 
+      message: 'Server error while updating profile image',
+      error: error.message,
     });
   }
 };
@@ -219,41 +152,27 @@ export const updateProfileImage = async (req, res) => {
 export const removeProfileImage = async (req, res) => {
   try {
     const { userId } = req.params;
-    
-    console.log('Removing profile image for userId:', userId);
-    
     const db = await connectDB();
-    
-    // Get user info
-    const user = await db.collection('users').findOne({ id: userId });
+
+    const userRes = await db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const user = userRes.rows[0];
     if (!user) {
-      return res.status(404).json({ 
+      return res.status(404).json({
         success: false,
-        message: 'User not found' 
+        message: 'User not found',
       });
     }
-    
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Remove profile image (set to null)
-    await db.collection('profiles').updateOne(
-      { userId: user.id },
-      { 
-        $set: { 
-          profileImage: null,
-          hasCustomImage: false,
-          updatedAt: new Date()
-        }
-      }
+
+    await db.query(
+      `UPDATE profiles
+       SET profile_image = NULL, has_custom_image = FALSE, updated_at = NOW()
+       WHERE user_id = $1`,
+      [user.id]
     );
-    
+
     res.json({
       success: true,
       message: 'Profile image removed successfully',
@@ -263,15 +182,15 @@ export const removeProfileImage = async (req, res) => {
         name: userName,
         profileImage: null,
         defaultInitial,
-        hasCustomImage: false
-      }
+        hasCustomImage: false,
+      },
     });
   } catch (error) {
     console.error('Remove profile image error:', error);
-    res.status(500).json({ 
+    res.status(500).json({
       success: false,
-      message: 'Server error', 
-      error: error.message 
+      message: 'Server error',
+      error: error.message,
     });
   }
 };
@@ -280,77 +199,59 @@ export const removeProfileImage = async (req, res) => {
 export const createOrUpdateProfile = async (req, res) => {
   try {
     const { userId } = req.params;
-    
-    console.log('Creating/updating profile for userId:', userId);
-    
     const db = await connectDB();
-    
-    // Find user
-    const user = await db.collection('users').findOne({ id: userId });
-    
+
+    const userRes = await db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const user = userRes.rows[0];
     if (!user) {
-      return res.status(404).json({ 
+      return res.status(404).json({
         success: false,
-        message: 'User not found' 
+        message: 'User not found',
       });
     }
-    
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Check if profile already exists
-    const existingProfile = await db.collection('profiles').findOne({ userId: user.id });
-    
+
+    const existingRes = await db.query(
+      'SELECT * FROM profiles WHERE user_id = $1 LIMIT 1',
+      [user.id]
+    );
+    const existingProfile = existingRes.rows[0];
+
     if (existingProfile) {
-      // Profile exists, return it
-      const profileData = {
-        userId: user.id,
-        username: user.username || 'User',
-        name: userName,
-        profileImage: existingProfile.profileImage || null,
-        defaultInitial,
-        hasCustomImage: existingProfile.profileImage ? true : false
-      };
-      
       return res.json({
         success: true,
         message: 'Profile already exists',
-        profile: profileData
+        profile: {
+          userId: user.id,
+          username: user.username || 'User',
+          name: userName,
+          profileImage: existingProfile.profile_image || null,
+          defaultInitial,
+          hasCustomImage: Boolean(existingProfile.profile_image),
+        },
       });
     }
-    
-    // Create new profile
-    const profileData = {
-      userId: user.id,
-      username: user.username || 'User',
-      name: userName,
-      profileImage: null,
-      defaultInitial,
-      hasCustomImage: false,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-    
-    await db.collection('profiles').insertOne(profileData);
-    console.log('Created new profile for user:', userName);
-    
+
+    const insertRes = await db.query(
+      `INSERT INTO profiles (user_id, username, name, profile_image, default_initial, has_custom_image, created_at, updated_at)
+       VALUES ($1, $2, $3, NULL, $4, FALSE, NOW(), NOW())
+       RETURNING *`,
+      [user.id, user.username || 'User', userName, defaultInitial]
+    );
+
     res.json({
       success: true,
       message: 'Profile created successfully',
-      profile: profileData
+      profile: mapProfile(insertRes.rows[0]),
     });
   } catch (error) {
     console.error('Create/update profile error:', error);
-    res.status(500).json({ 
+    res.status(500).json({
       success: false,
-      message: 'Server error', 
-      error: error.message 
+      message: 'Server error',
+      error: error.message,
     });
   }
 };

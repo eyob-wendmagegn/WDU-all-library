@@ -13,10 +13,11 @@ export const protect = async (req, res, next) => {
     if (!payload?.id) return res.status(401).json({ message: 'Invalid token payload' });
 
     const db = await connectDB();
-    const user = await db.collection('users').findOne(
-      { id: payload.id },
-      { projection: { _id: 0, password: 0 } }
+    const result = await db.query(
+      'SELECT id, username, role FROM users WHERE id = $1 LIMIT 1',
+      [payload.id]
     );
+    const user = result.rows[0];
     if (!user) return res.status(401).json({ message: 'Invalid token' });
 
     req.user = {

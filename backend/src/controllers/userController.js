@@ -1,5 +1,7 @@
+// src/controllers/userController.js
 import { connectDB } from '../config/db.js';
 import { hashPassword } from '../utils/hash.js';
+import { mapUser } from '../utils/mappers.js';
 import Joi from 'joi';
 
 // ------------------------------------------------------------
@@ -8,8 +10,6 @@ import Joi from 'joi';
 const createSchema = Joi.object({
   id: Joi.string().required(),
   name: Joi.string().min(2).required(),
-  // Username and Email made optional so Admin can create the ID,
-  // and the User sets them during First Login.
   username: Joi.string().min(3).allow('').optional(),
   email: Joi.string().email().allow('').optional(),
   role: Joi.string().valid('admin', 'librarian', 'teacher', 'student').required(),
@@ -24,59 +24,39 @@ export const createUser = async (req, res) => {
   try {
     const db = await connectDB();
 
-    // Check ID existence (Always required)
-    const idExists = await db.collection('users').findOne({ id: value.id });
-    if (idExists) return res.status(400).json({ message: 'ID already in use' });
+    const idExists = await db.query('SELECT 1 FROM users WHERE id = $1 LIMIT 1', [value.id]);
+    if (idExists.rowCount > 0) return res.status(400).json({ message: 'ID already in use' });
 
-    // Only check Username/Email uniqueness if they are provided
-    if (value.username && value.username.trim() !== "") {
-      const usernameExists = await db.collection('users').findOne({ username: value.username.trim() });
-      if (usernameExists) return res.status(400).json({ message: 'Username already taken' });
+    const cleanUsername = value.username && value.username.trim() !== '' ? value.username.trim() : null;
+    const cleanEmail = value.email && value.email.trim() !== '' ? value.email.trim() : null;
+    const cleanDept = value.department ? value.department.trim() : '';
+
+    if (cleanUsername) {
+      const usernameExists = await db.query('SELECT 1 FROM users WHERE username = $1 LIMIT 1', [cleanUsername]);
+      if (usernameExists.rowCount > 0) return res.status(400).json({ message: 'Username already taken' });
     }
 
-    if (value.email && value.email.trim() !== "") {
-      const emailExists = await db.collection('users').findOne({ email: value.email.trim() });
-      if (emailExists) return res.status(400).json({ message: 'Email already registered' });
+    if (cleanEmail) {
+      const emailExists = await db.query('SELECT 1 FROM users WHERE email = $1 LIMIT 1', [cleanEmail]);
+      if (emailExists.rowCount > 0) return res.status(400).json({ message: 'Email already registered' });
     }
 
     const tempPwd = 'temp123';
     const hashed = await hashPassword(tempPwd);
 
-    const doc = {
-      ...value,
-      password: hashed,
-      passwordChanged: false,
-      createdAt: new Date(),
-      // Add updatedAt field for tracking changes (FIX for report)
-      updatedAt: new Date(),
-    };
-
-    // CRITICAL FIX: To prevent E11000 duplicate key error on unique indexes,
-    // we must not include these fields at all if they are empty strings.
-    // MongoDB's unique index considers '' as a specific value, so multiple '' will clash.
-    // Sparse indexes ignore fields that are missing.
-    if (!doc.username || doc.username.trim() === "") {
-      delete doc.username;
-    } else {
-      doc.username = doc.username.trim();
-    }
-
-    if (!doc.email || doc.email.trim() === "") {
-      delete doc.email;
-    } else {
-      doc.email = doc.email.trim();
-    }
-
-    await db.collection('users').insertOne(doc);
-
-    const user = await db.collection('users').findOne(
-      { id: value.id },
-      { projection: { password: 0, _id: 0 } }
+    const insertResult = await db.query(
+      `INSERT INTO users (id, name, username, email, role, department, status, password, password_changed, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, NOW(), NOW())
+       RETURNING *`,
+      [value.id, value.name.trim(), cleanUsername, cleanEmail, value.role, cleanDept, value.status, hashed]
     );
 
-    res.status(201).json(user);
+    res.status(201).json(mapUser(insertResult.rows[0]));
   } catch (e) {
     console.error(e);
+    if (e.code === '23505') {
+      return res.status(400).json({ message: 'Duplicate ID, username, or email' });
+    }
     res.status(500).json({ message: 'Server error' });
   }
 };
@@ -85,7 +65,7 @@ export const createUser = async (req, res) => {
 // IMPORT USERS BULK
 // ------------------------------------------------------------
 const importSchema = Joi.object({
-  users: Joi.array().items(createSchema).required()
+  users: Joi.array().items(createSchema).required(),
 });
 
 export const importUsers = async (req, res) => {
@@ -98,56 +78,52 @@ export const importUsers = async (req, res) => {
     const errors = [];
     let importedCount = 0;
 
-    // Prepare common password hash once
     const tempPwd = 'temp123';
     const hashed = await hashPassword(tempPwd);
 
     for (const userData of usersToImport) {
       try {
         const userId = String(userData.id).trim();
-        const username = userData.username ? userData.username.trim() : "";
-        const email = userData.email ? userData.email.trim() : "";
+        const username = userData.username ? userData.username.trim() : '';
+        const email = userData.email ? userData.email.trim() : '';
+        const department = userData.department ? userData.department.trim() : '';
 
-        // Build OR query based on what is provided
-        // IMPORTANT: We only include checks for username/email if they are non-empty strings
-        // to avoid matching multiple "unassigned" accounts against each other during the check.
-        const checks = [{ id: userId }];
-        if (username !== "") {
-          checks.push({ username: username });
+        const conditions = ['id = $1'];
+        const params = [userId];
+
+        if (username !== '') {
+          params.push(username);
+          conditions.push(`username = $${params.length}`);
         }
-        if (email !== "") {
-          checks.push({ email: email });
+        if (email !== '') {
+          params.push(email);
+          conditions.push(`email = $${params.length}`);
         }
 
-        // Check for existing ID, Username, or Email
-        const existing = await db.collection('users').findOne({ $or: checks });
+        const existing = await db.query(
+          `SELECT id FROM users WHERE ${conditions.join(' OR ')} LIMIT 1`,
+          params
+        );
 
-        if (existing) {
+        if (existing.rowCount > 0) {
           errors.push({ id: userId, message: `Conflict: User with ID, Username, or Email '${userId}' already exists.` });
-          continue; // Skip this user
+          continue;
         }
 
-        const doc = {
-          ...userData,
-          id: userId,
-          name: userData.name.trim(),
-          username: username || '',
-          email: email || '',
-          password: hashed,
-          passwordChanged: false,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        };
-
-        // CRITICAL FIX: To prevent E11000 duplicate key error on { username: null } or { username: "" },
-        // we must not include these fields at all if they are empty, PROVIDED the index is sparse.
-        // If the index is NOT sparse, the database will still complain about multiple nulls.
-        // For standard unique indexes, we force them to '' but that only allows ONE unassigned user.
-        // The most robust way is to ensure the database index is sparse and omit empty fields.
-        if (!doc.username || doc.username === "") delete doc.username;
-        if (!doc.email || doc.email === "") delete doc.email;
-
-        await db.collection('users').insertOne(doc);
+        await db.query(
+          `INSERT INTO users (id, name, username, email, role, department, status, password, password_changed, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, NOW(), NOW())`,
+          [
+            userId,
+            userData.name.trim(),
+            username !== '' ? username : null,
+            email !== '' ? email : null,
+            userData.role,
+            department,
+            userData.status || 'active',
+            hashed,
+          ]
+        );
         importedCount++;
       } catch (err) {
         console.error(`Error importing user ${userData.id}:`, err);
@@ -158,7 +134,7 @@ export const importUsers = async (req, res) => {
     res.status(201).json({
       message: 'Import process completed',
       importedCount,
-      errors
+      errors,
     });
   } catch (e) {
     console.error(e);
@@ -172,13 +148,14 @@ export const importUsers = async (req, res) => {
 export const getMe = async (req, res) => {
   try {
     const db = await connectDB();
-    const user = await db.collection('users').findOne(
-      { id: req.user.id },
-      { projection: { password: 0, _id: 0 } }
+    const result = await db.query(
+      'SELECT * FROM users WHERE id = $1 LIMIT 1',
+      [req.user.id]
     );
+    const user = result.rows[0];
 
     if (!user) return res.status(404).json({ message: 'User not found' });
-    res.json(user);
+    res.json(mapUser(user));
   } catch (e) {
     console.error(e);
     res.status(500).json({ message: 'Server error' });
@@ -193,32 +170,52 @@ export const getUsers = async (req, res) => {
     const db = await connectDB();
     const { page = 1, limit = 10, search = '', role = '', status = '' } = req.query;
 
-    const query = {
-      $and: [
-        {
-          $or: [
-            { name: { $regex: search, $options: 'i' } },
-            { username: { $regex: search, $options: 'i' } },
-            { id: { $regex: search, $options: 'i' } },
-            { email: { $regex: search, $options: 'i' } }, // Search by email
-          ],
-        },
-        role ? { role } : {},
-        status && status !== 'all' ? { status } : {},
-      ],
-    };
+    const conditions = [];
+    const params = [];
 
-    const users = await db
-      .collection('users')
-      .find(query)
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .project({ password: 0, _id: 0 })
-      .toArray();
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(name ILIKE $${idx} OR COALESCE(username, '') ILIKE $${idx} OR id ILIKE $${idx} OR COALESCE(email, '') ILIKE $${idx})`
+      );
+    }
 
-    const total = await db.collection('users').countDocuments(query);
+    if (role) {
+      params.push(role);
+      conditions.push(`role = $${params.length}`);
+    }
 
-    res.json({ users, total, page: +page, limit: +limit });
+    if (status && status !== 'all') {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const pageNum = +page;
+    const limitNum = +limit;
+    const offset = (pageNum - 1) * limitNum;
+
+    const countResult = await db.query(
+      `SELECT COUNT(*)::int AS total FROM users ${whereClause}`,
+      params
+    );
+    const total = countResult.rows[0].total;
+
+    const listParams = [...params, limitNum, offset];
+    const usersResult = await db.query(
+      `SELECT * FROM users ${whereClause}
+       ORDER BY created_at DESC
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    );
+
+    res.json({
+      users: usersResult.rows.map((row) => mapUser(row)),
+      total,
+      page: pageNum,
+      limit: limitNum,
+    });
   } catch (e) {
     console.error(e);
     res.status(500).json({ message: 'Server error' });
@@ -229,10 +226,10 @@ export const getUsers = async (req, res) => {
 // UPDATE USER – ADMIN CANNOT BE DEACTIVATED
 // ------------------------------------------------------------
 const updateSchema = Joi.object({
-  id: Joi.string().optional(), // Allow updating ID
+  id: Joi.string().optional(),
   name: Joi.string().min(2).optional(),
   username: Joi.string().min(3).optional(),
-  email: Joi.string().email().optional(), // Added Email
+  email: Joi.string().email().optional(),
   role: Joi.string().valid('admin', 'librarian', 'teacher', 'student').optional(),
   department: Joi.string().allow('').optional(),
   status: Joi.string().valid('active', 'deactive').optional(),
@@ -246,67 +243,78 @@ export const updateUser = async (req, res) => {
   try {
     const db = await connectDB();
 
-    const currentUser = await db.collection('users').findOne({ id });
+    const currentResult = await db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [id]);
+    const currentUser = currentResult.rows[0];
     if (!currentUser) return res.status(404).json({ message: 'User not found' });
 
-    // BLOCK: Cannot change admin role
     if (currentUser.role === 'admin' && value.role && value.role !== 'admin') {
       return res.status(403).json({ message: 'Cannot change admin role.' });
     }
 
-    // BLOCK: Cannot deactivate admin
     if (currentUser.role === 'admin' && value.status === 'deactive') {
       return res.status(403).json({ message: 'Cannot deactivate admin account.' });
     }
 
-    // Check ID uniqueness if changed
     if (value.id && value.id !== id) {
-      const idExists = await db.collection('users').findOne({ id: value.id });
-      if (idExists) return res.status(400).json({ message: 'ID already in use' });
+      const idExists = await db.query('SELECT 1 FROM users WHERE id = $1 LIMIT 1', [value.id]);
+      if (idExists.rowCount > 0) return res.status(400).json({ message: 'ID already in use' });
     }
 
-    // Username uniqueness
     if (value.username && value.username !== currentUser.username) {
-      const exists = await db.collection('users').findOne({
-        username: value.username,
-        id: { $ne: id },
-      });
-      if (exists) return res.status(400).json({ message: 'Username already taken' });
+      const exists = await db.query(
+        'SELECT 1 FROM users WHERE username = $1 AND id <> $2 LIMIT 1',
+        [value.username, id]
+      );
+      if (exists.rowCount > 0) return res.status(400).json({ message: 'Username already taken' });
     }
 
-    // Email uniqueness
     if (value.email && value.email !== currentUser.email) {
-      const exists = await db.collection('users').findOne({
-        email: value.email,
-        id: { $ne: id },
-      });
-      if (exists) return res.status(400).json({ message: 'Email already registered to another user' });
+      const exists = await db.query(
+        'SELECT 1 FROM users WHERE email = $1 AND id <> $2 LIMIT 1',
+        [value.email, id]
+      );
+      if (exists.rowCount > 0) return res.status(400).json({ message: 'Email already registered to another user' });
     }
 
-    // FIX: Create update data with timestamp tracking for reports
-    const updateData = { ...value };
-    
-    // Always update updatedAt timestamp (IMPORTANT for deactivated users report)
-    updateData.updatedAt = new Date();
-    
-    // Track deactivation time specifically when status changes to 'deactive'
+    const fieldMap = {
+      id: 'id',
+      name: 'name',
+      username: 'username',
+      email: 'email',
+      role: 'role',
+      department: 'department',
+      status: 'status',
+    };
+
+    const sets = ['updated_at = NOW()'];
+    const params = [];
+
+    for (const [key, col] of Object.entries(fieldMap)) {
+      if (value[key] !== undefined) {
+        params.push(value[key]);
+        sets.push(`${col} = $${params.length}`);
+      }
+    }
+
     if (value.status === 'deactive' && currentUser.status !== 'deactive') {
-      updateData.deactivatedAt = new Date();
+      sets.push('deactivated_at = NOW()');
     }
 
-    const result = await db.collection('users').findOneAndUpdate(
-      { id },
-      { $set: updateData },
-      { returnDocument: 'after', projection: { password: 0, _id: 0 } }
+    params.push(id);
+    const updatedResult = await db.query(
+      `UPDATE users SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
+      params
     );
 
-    // handle both older and newer MongoDB drivers
-    const updatedUser = result.value || result;
-
+    const updatedUser = updatedResult.rows[0];
     if (!updatedUser) return res.status(404).json({ message: 'User not found' });
-    res.json(updatedUser);
+
+    res.json(mapUser(updatedUser));
   } catch (e) {
     console.error(e);
+    if (e.code === '23505') {
+      return res.status(400).json({ message: 'Duplicate ID, username, or email' });
+    }
     res.status(500).json({ message: 'Server error' });
   }
 };
@@ -318,14 +326,15 @@ export const deleteUser = async (req, res) => {
   const { id } = req.params;
   try {
     const db = await connectDB();
-    const user = await db.collection('users').findOne({ id });
+    const userResult = await db.query('SELECT role FROM users WHERE id = $1 LIMIT 1', [id]);
+    const user = userResult.rows[0];
 
     if (!user) return res.status(404).json({ message: 'User not found' });
     if (user.role === 'admin') {
       return res.status(403).json({ message: 'Cannot delete admin account.' });
     }
 
-    await db.collection('users').deleteOne({ id });
+    await db.query('DELETE FROM users WHERE id = $1', [id]);
     res.json({ message: 'User deleted successfully' });
   } catch (e) {
     console.error(e);

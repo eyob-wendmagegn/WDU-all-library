@@ -6,13 +6,14 @@
   "scripts": {
     "dev": "nodemon src/server.js",
     "dev:server": "nodemon src/server.js",
+    "migrate": "node src/migrate.js",
     "seed": "node seed.js",
     "start": "node src/server.js"
   },
   "keywords": [],
   "author": "Eyob",
   "license": "ISC",
-  "description": "Library Management System - Backend (Express + MongoDB)",
+  "description": "Library Management System - Backend (Express + Neon PostgreSQL)",
   "dependencies": {
     "@google/genai": "^1.33.0",
     "axios": "^1.13.2",
@@ -23,9 +24,8 @@
     "express": "^4.21.1",
     "joi": "^17.13.3",
     "jsonwebtoken": "^9.0.2",
-    "mongodb": "^6.9.0",
-    "mongoose": "^8.19.3",
     "nodemailer": "^7.0.11",
+    "pg": "^8.23.1",
     "uuid": "^13.0.0"
   },
   "devDependencies": {

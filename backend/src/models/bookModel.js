@@ -1,309 +1,222 @@
 // models/bookModel.js
+import { mapBook } from '../utils/mappers.js';
 
-/**
- * Book Model
- * Contains all database queries for book operations
- * This follows the same structure as your existing code
- */
 export class BookModel {
   constructor(db) {
     this.db = db;
-    this.collection = db.collection('books');
   }
 
-  /**
-   * Find book by ID
-   */
   async findById(id) {
-    return await this.collection.findOne({ id });
+    const res = await this.db.query('SELECT * FROM books WHERE id = $1 LIMIT 1', [id]);
+    return mapBook(res.rows[0]);
   }
 
-  /**
-   * Find book by ISBN
-   */
   async findByISBN(isbn) {
-    return await this.collection.findOne({ isbn });
+    const res = await this.db.query('SELECT * FROM books WHERE isbn = $1 LIMIT 1', [isbn]);
+    return mapBook(res.rows[0]);
   }
 
-  /**
-   * Check if book ID exists
-   */
   async existsById(id) {
-    const count = await this.collection.countDocuments({ id });
-    return count > 0;
+    const res = await this.db.query('SELECT 1 FROM books WHERE id = $1 LIMIT 1', [id]);
+    return res.rowCount > 0;
   }
 
-  /**
-   * Create new book
-   */
   async create(bookData, addedBy = null) {
-    const newBook = {
-      ...bookData,
-      addedBy,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-
-    const result = await this.collection.insertOne(newBook);
-    return { ...newBook, _id: result.insertedId };
+    const res = await this.db.query(
+      `INSERT INTO books (id, name, title, author, category, publisher, isbn, copies, added_by, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
+       RETURNING *`,
+      [
+        bookData.id,
+        bookData.name,
+        bookData.title,
+        bookData.author || null,
+        bookData.category,
+        bookData.publisher,
+        bookData.isbn,
+        bookData.copies,
+        addedBy,
+      ]
+    );
+    return mapBook(res.rows[0]);
   }
 
-  /**
-   * Get books with pagination and search
-   */
   async getAll({ page = 1, limit = 10, search = '' }) {
-    const query = search
-      ? {
-          $or: [
-            { id: { $regex: search, $options: 'i' } },
-            { name: { $regex: search, $options: 'i' } },
-            { title: { $regex: search, $options: 'i' } },
-          ],
-        }
-      : {};
+    const params = [];
+    let where = '';
+    if (search) {
+      params.push(`%${search}%`);
+      where = 'WHERE (id ILIKE $1 OR name ILIKE $1 OR title ILIKE $1)';
+    }
+    const offset = (+page - 1) * +limit;
 
-    const books = await this.collection
-      .find(query)
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM books ${where}`, params);
+    const total = countRes.rows[0].total;
 
-    const total = await this.collection.countDocuments(query);
+    const listRes = await this.db.query(
+      `SELECT * FROM books ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, +limit, offset]
+    );
 
     return {
-      books,
+      books: listRes.rows.map(mapBook),
       total,
       page: +page,
       limit: +limit,
-      totalPages: Math.ceil(total / +limit)
+      totalPages: Math.ceil(total / +limit),
     };
   }
 
-  /**
-   * Update book by ID
-   */
   async updateById(id, updateData) {
-    const result = await this.collection.updateOne(
-      { id },
-      { 
-        $set: {
-          ...updateData,
-          updatedAt: new Date()
-        }
-      }
-    );
-
-    return {
-      matchedCount: result.matchedCount,
-      modifiedCount: result.modifiedCount,
-      success: result.matchedCount > 0
+    const map = {
+      name: 'name',
+      title: 'title',
+      author: 'author',
+      category: 'category',
+      publisher: 'publisher',
+      isbn: 'isbn',
+      copies: 'copies',
     };
+    const sets = ['updated_at = NOW()'];
+    const params = [];
+    for (const [k, col] of Object.entries(map)) {
+      if (updateData[k] !== undefined) {
+        params.push(updateData[k]);
+        sets.push(`${col} = $${params.length}`);
+      }
+    }
+    params.push(id);
+    const res = await this.db.query(
+      `UPDATE books SET ${sets.join(', ')} WHERE id = $${params.length}`,
+      params
+    );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Delete book by ID
-   */
   async deleteById(id) {
-    const result = await this.collection.deleteOne({ id });
-    
-    return {
-      deletedCount: result.deletedCount,
-      success: result.deletedCount > 0
-    };
+    const res = await this.db.query('DELETE FROM books WHERE id = $1', [id]);
+    return { deletedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Search books with multiple fields
-   */
   async searchBooks(searchTerm, page = 1, limit = 10) {
-    const query = searchTerm
-      ? {
-          $or: [
-            { id: { $regex: searchTerm, $options: 'i' } },
-            { name: { $regex: searchTerm, $options: 'i' } },
-            { title: { $regex: searchTerm, $options: 'i' } },
-            { author: { $regex: searchTerm, $options: 'i' } },
-            { category: { $regex: searchTerm, $options: 'i' } },
-            { publisher: { $regex: searchTerm, $options: 'i' } },
-            { isbn: { $regex: searchTerm, $options: 'i' } },
-          ],
-        }
-      : {};
-
-    const books = await this.collection
-      .find(query)
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      books,
-      total,
-      page: +page,
-      limit: +limit
-    };
-  }
-
-  /**
-   * Get books by category
-   */
-  async getByCategory(category, page = 1, limit = 10) {
-    const books = await this.collection
-      .find({ category })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments({ category });
-
-    return {
-      books,
-      total,
-      page: +page,
-      limit: +limit
-    };
-  }
-
-  /**
-   * Update book copies count
-   */
-  async updateCopies(bookId, changeAmount) {
-    const result = await this.collection.updateOne(
-      { id: bookId },
-      { 
-        $inc: { copies: changeAmount },
-        $set: { updatedAt: new Date() }
-      }
+    const params = [];
+    let where = '';
+    if (searchTerm) {
+      params.push(`%${searchTerm}%`);
+      where = `WHERE (id ILIKE $1 OR name ILIKE $1 OR title ILIKE $1 OR COALESCE(author, '') ILIKE $1 OR category ILIKE $1 OR publisher ILIKE $1 OR isbn ILIKE $1)`;
+    }
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM books ${where}`, params);
+    const listRes = await this.db.query(
+      `SELECT * FROM books ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, +limit, offset]
     );
-
     return {
-      matchedCount: result.matchedCount,
-      modifiedCount: result.modifiedCount,
-      success: result.matchedCount > 0
-    };
-  }
-
-  /**
-   * Check if book has available copies
-   */
-  async hasAvailableCopies(bookId) {
-    const book = await this.collection.findOne({ id: bookId });
-    return book && book.copies > 0;
-  }
-
-  /**
-   * Get total books count
-   */
-  async getTotalCount() {
-    return await this.collection.countDocuments();
-  }
-
-  /**
-   * Get recent books
-   */
-  async getRecent(limit = 10) {
-    return await this.collection
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .toArray();
-  }
-
-  /**
-   * Get books added by specific user
-   */
-  async getBooksByUser(userId, page = 1, limit = 10) {
-    const books = await this.collection
-      .find({ addedBy: userId })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments({ addedBy: userId });
-
-    return {
-      books,
-      total,
+      books: listRes.rows.map(mapBook),
+      total: countRes.rows[0].total,
       page: +page,
-      limit: +limit
+      limit: +limit,
     };
   }
 
-  /**
-   * Get book statistics
-   */
-  async getStatistics() {
-    const totalBooks = await this.collection.countDocuments();
-    
-    const byCategory = await this.collection.aggregate([
-      { $group: { _id: '$category', count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
+  async getByCategory(category, page = 1, limit = 10) {
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM books WHERE category = $1', [category]);
+    const listRes = await this.db.query(
+      'SELECT * FROM books WHERE category = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [category, +limit, offset]
+    );
+    return {
+      books: listRes.rows.map(mapBook),
+      total: countRes.rows[0].total,
+      page: +page,
+      limit: +limit,
+    };
+  }
 
-    const availableBooks = await this.collection.countDocuments({ copies: { $gt: 0 } });
-    const unavailableBooks = totalBooks - availableBooks;
+  async updateCopies(bookId, changeAmount) {
+    const res = await this.db.query(
+      'UPDATE books SET copies = copies + $1, updated_at = NOW() WHERE id = $2',
+      [changeAmount, bookId]
+    );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount, success: res.rowCount > 0 };
+  }
+
+  async hasAvailableCopies(bookId) {
+    const res = await this.db.query('SELECT copies FROM books WHERE id = $1 LIMIT 1', [bookId]);
+    return res.rowCount > 0 && res.rows[0].copies > 0;
+  }
+
+  async getTotalCount() {
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM books');
+    return res.rows[0].count;
+  }
+
+  async getRecent(limit = 10) {
+    const res = await this.db.query('SELECT * FROM books ORDER BY created_at DESC LIMIT $1', [limit]);
+    return res.rows.map(mapBook);
+  }
+
+  async getBooksByUser(userId, page = 1, limit = 10) {
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM books WHERE added_by = $1', [userId]);
+    const listRes = await this.db.query(
+      'SELECT * FROM books WHERE added_by = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [userId, +limit, offset]
+    );
+    return {
+      books: listRes.rows.map(mapBook),
+      total: countRes.rows[0].total,
+      page: +page,
+      limit: +limit,
+    };
+  }
+
+  async getStatistics() {
+    const [totalRes, availableRes, byCategoryRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM books'),
+      this.db.query('SELECT COUNT(*)::int AS count FROM books WHERE copies > 0'),
+      this.db.query(
+        'SELECT category AS _id, COUNT(*)::int AS count FROM books GROUP BY category ORDER BY count DESC'
+      ),
+    ]);
+
+    const totalBooks = totalRes.rows[0].count;
+    const availableBooks = availableRes.rows[0].count;
 
     return {
       totalBooks,
       availableBooks,
-      unavailableBooks,
-      byCategory,
-      lastUpdated: new Date()
+      unavailableBooks: totalBooks - availableBooks,
+      byCategory: byCategoryRes.rows,
+      lastUpdated: new Date(),
     };
   }
 
-  /**
-   * Bulk update books
-   */
   async bulkUpdate(updates) {
-    const bulkOperations = updates.map(update => ({
-      updateOne: {
-        filter: { id: update.id },
-        update: { $set: update.data }
-      }
-    }));
-
-    if (bulkOperations.length === 0) {
-      return { modifiedCount: 0 };
+    if (!updates || updates.length === 0) return { modifiedCount: 0 };
+    let modifiedCount = 0;
+    for (const update of updates) {
+      const res = await this.updateById(update.id, update.data);
+      modifiedCount += res.modifiedCount;
     }
-
-    const result = await this.collection.bulkWrite(bulkOperations);
-    return result;
+    return { modifiedCount };
   }
 
-  /**
-   * Get book categories
-   */
   async getCategories() {
-    const categories = await this.collection.distinct('category');
-    return categories.filter(category => category); // Remove null/empty values
+    const res = await this.db.query(
+      `SELECT DISTINCT category FROM books WHERE category IS NOT NULL AND category <> '' ORDER BY category ASC`
+    );
+    return res.rows.map((r) => r.category);
   }
 
-  /**
-   * Get book with related data
-   */
   async getBookWithDetails(bookId) {
-    const book = await this.collection.findOne({ id: bookId });
-    if (!book) return null;
-
-    // This is a base method - in real implementation you might join with other collections
-    return {
-      ...book,
-      // Additional details can be added here
-    };
+    return this.findById(bookId);
   }
 }
 
-/**
- * Initialize and export the BookModel instance
- */
 export function initBookModel(db) {
   return new BookModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default BookModel;

@@ -1,7 +1,7 @@
-
+// src/controllers/borrowController.js
 import Joi from 'joi';
-import { ObjectId } from 'mongodb';
 import { connectDB } from '../config/db.js';
+import { isValidUUID, mapBorrow } from '../utils/mappers.js';
 
 /* --------------------------------------------------------------
    JOI Schemas
@@ -26,7 +26,6 @@ const returnSchema = Joi.object({
   bookId: Joi.string().required(),
 });
 
-// Librarian direct borrow schema
 const librarianBorrowSchema = Joi.object({
   userId: Joi.string().required(),
   username: Joi.string().required(),
@@ -43,23 +42,23 @@ const calculateFine = (dueDate, userType = 'student') => {
   const now = new Date();
   const due = new Date(dueDate);
   const msDiff = now - due;
-  
-  if (msDiff <= 0) return 0; // Not overdue yet
+
+  if (msDiff <= 0) return 0;
 
   const daysLate = Math.ceil(msDiff / (1000 * 60 * 60 * 24));
-  
+
   // Teacher: 2 days grace period, then 10 ETB per day
   if (userType === 'teacher') {
     const daysAfterGrace = Math.max(0, daysLate - 2);
     return daysAfterGrace * 10;
   }
-  
+
   // Student: 1 day grace period, then 10 ETB per day
   if (userType === 'student') {
     const daysAfterGrace = Math.max(0, daysLate - 1);
     return daysAfterGrace * 10;
   }
-  
+
   // Other user types: immediate fine
   return daysLate * 10;
 };
@@ -74,41 +73,45 @@ export const requestBook = async (req, res) => {
   try {
     const db = await connectDB();
 
-    // Get user with userType
-    const user = await db.collection('users').findOne({
-      id: value.userId,
-      username: value.username,
-    });
+    const userRes = await db.query(
+      'SELECT id, username, role FROM users WHERE id = $1 AND username = $2 LIMIT 1',
+      [value.userId, value.username]
+    );
+    const user = userRes.rows[0];
     if (!user) return res.status(404).json({ message: 'Invalid user ID or username' });
 
-    const book = await db.collection('books').findOne({
-      id: value.bookId,
-      name: value.bookName,
-    });
+    const bookRes = await db.query(
+      'SELECT id, name, title, copies FROM books WHERE id = $1 AND name = $2 LIMIT 1',
+      [value.bookId, value.bookName]
+    );
+    const book = bookRes.rows[0];
     if (!book) return res.status(404).json({ message: 'Invalid book ID or name' });
 
-    // Check if user already has a pending or active borrow
-    const existingActive = await db.collection('borrows').findOne({
-      userId: value.userId,
-      status: { $in: ['pending', 'approved', 'borrowed'] },
-      returnedAt: null,
-    });
-    if (existingActive) {
+    // Check if user already has a pending, approved, or active borrow
+    const existingActiveRes = await db.query(
+      `SELECT status FROM borrows
+       WHERE user_id = $1 AND status IN ('pending', 'approved', 'borrowed') AND returned_at IS NULL
+       LIMIT 1`,
+      [value.userId]
+    );
+    if (existingActiveRes.rowCount > 0) {
       return res.status(400).json({
         message: 'You already have an active request or borrowed book',
-        existingStatus: existingActive.status,
+        existingStatus: existingActiveRes.rows[0].status,
       });
     }
 
     // Check if user has a rejected request for the same book within 24 hours
-    const rejectedRequest = await db.collection('borrows').findOne({
-      userId: value.userId,
-      bookId: value.bookId,
-      status: 'rejected',
-    });
+    const rejectedRes = await db.query(
+      `SELECT approved_at FROM borrows
+       WHERE user_id = $1 AND book_id = $2 AND status = 'rejected'
+       ORDER BY approved_at DESC NULLS LAST
+       LIMIT 1`,
+      [value.userId, value.bookId]
+    );
 
-    if (rejectedRequest) {
-      const rejectionTime = new Date(rejectedRequest.approvedAt);
+    if (rejectedRes.rowCount > 0 && rejectedRes.rows[0].approved_at) {
+      const rejectionTime = new Date(rejectedRes.rows[0].approved_at);
       const now = new Date();
       const hoursSinceRejection = (now - rejectionTime) / (1000 * 60 * 60);
 
@@ -121,34 +124,31 @@ export const requestBook = async (req, res) => {
       }
     }
 
-    // Create the request
-    const borrowRequest = {
-      userId: value.userId,
-      username: value.username,
-      bookId: value.bookId,
-      bookName: value.bookName,
-      bookTitle: book.title,
-      userType: user.role || 'student',
-      requestedAt: new Date(),
-      dueDate: new Date(value.dueDate),
-      status: 'pending',
-      borrowedAt: null,
-      returnedAt: null,
-      fine: 0,
-      approvedBy: null,
-      approvedAt: null,
-      rejectionReason: null,
-      requestedBy: value.userId,
-    };
-
-    await db.collection('borrows').insertOne(borrowRequest);
+    const insertRes = await db.query(
+      `INSERT INTO borrows (
+         user_id, username, book_id, book_name, book_title, user_type,
+         requested_at, due_date, status, borrowed_at, returned_at, fine,
+         approved_by, approved_at, rejection_reason, requested_by, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, 'pending', NULL, NULL, 0, NULL, NULL, NULL, $8, NOW(), NOW())
+       RETURNING *`,
+      [
+        value.userId,
+        value.username,
+        value.bookId,
+        value.bookName,
+        book.title,
+        user.role || 'student',
+        new Date(value.dueDate),
+        value.userId,
+      ]
+    );
 
     res.status(201).json({
       message: 'Book request submitted for librarian approval',
-      request: borrowRequest,
+      request: mapBorrow(insertRes.rows[0]),
       availability: book.copies > 0 ? 'available' : 'none',
       userType: user.role,
-      finePolicy: user.role === 'teacher' ? '2 days grace period' : '1 day grace period'
+      finePolicy: user.role === 'teacher' ? '2 days grace period' : '1 day grace period',
     });
   } catch (e) {
     console.error(e);
@@ -166,64 +166,66 @@ export const approveRequest = async (req, res) => {
   try {
     const db = await connectDB();
 
-    const borrow = await db.collection('borrows').findOne({
-      _id: new ObjectId(value.borrowId),
-      status: 'pending',
-    });
+    if (!isValidUUID(value.borrowId)) {
+      return res.status(404).json({ message: 'Pending request not found' });
+    }
+
+    const borrowRes = await db.query(
+      `SELECT * FROM borrows WHERE _id = $1 AND status = 'pending' LIMIT 1`,
+      [value.borrowId]
+    );
+    const borrow = borrowRes.rows[0];
     if (!borrow) return res.status(404).json({ message: 'Pending request not found' });
 
     if (value.action === 'approve') {
-      // Check if book still has copies available
-      const book = await db.collection('books').findOne({ id: borrow.bookId });
+      const bookRes = await db.query(
+        'SELECT copies FROM books WHERE id = $1 LIMIT 1',
+        [borrow.book_id]
+      );
+      const book = bookRes.rows[0];
       if (!book || book.copies <= 0) {
         return res.status(400).json({ message: 'No copies available' });
       }
 
-      // Check if user already has an active borrow or approved request
-      const existingBorrow = await db.collection('borrows').findOne({
-        userId: borrow.userId,
-        status: { $in: ['approved', 'borrowed'] },
-        returnedAt: null,
-      });
-      if (existingBorrow) {
-        return res.status(400).json({ 
-          message: 'User already has a borrowed book or an approved request' 
+      const existingBorrowRes = await db.query(
+        `SELECT 1 FROM borrows
+         WHERE user_id = $1 AND status IN ('approved', 'borrowed') AND returned_at IS NULL
+         LIMIT 1`,
+        [borrow.user_id]
+      );
+      if (existingBorrowRes.rowCount > 0) {
+        return res.status(400).json({
+          message: 'User already has a borrowed book or an approved request',
         });
       }
 
-      // Update borrow record to 'approved' (Student must confirm to borrow)
-      await db.collection('borrows').updateOne(
-        { _id: borrow._id },
-        {
-          $set: {
-            status: 'approved',
-            approvedBy: req.user.id,
-            approvedAt: new Date(),
-          },
-        }
+      await db.query(
+        `UPDATE borrows
+         SET status = 'approved', approved_by = $1, approved_at = NOW(), updated_at = NOW()
+         WHERE _id = $2`,
+        [req.user.id, borrow._id]
       );
 
-      res.json({ 
-        message: 'Request approved. Student must confirm borrowing to finalize.', 
+      res.json({
+        message: 'Request approved. Student must confirm borrowing to finalize.',
         status: 'approved',
-        userType: borrow.userType
+        userType: borrow.user_type,
       });
     } else if (value.action === 'reject') {
-      await db.collection('borrows').updateOne(
-        { _id: borrow._id },
-        {
-          $set: {
-            status: 'rejected',
-            approvedBy: req.user.id,
-            approvedAt: new Date(),
-            rejectionReason: value.reason || 'Request rejected',
-          },
-        }
+      await db.query(
+        `UPDATE borrows
+         SET status = 'rejected',
+             approved_by = $1,
+             approved_at = NOW(),
+             rejection_reason = $2,
+             updated_at = NOW()
+         WHERE _id = $3`,
+        [req.user.id, value.reason || 'Request rejected', borrow._id]
       );
 
-      res.json({ 
-        message: 'Request rejected', 
-        status: 'rejected' 
+      res.json({
+        message: 'Request rejected',
+        status: 'rejected',
       });
     }
   } catch (e) {
@@ -233,7 +235,7 @@ export const approveRequest = async (req, res) => {
 };
 
 /* --------------------------------------------------------------
-   CONFIRM BORROW – student action to finalize borrowing after approval
+   CONFIRM BORROW – student/teacher action to finalize borrowing
    -------------------------------------------------------------- */
 export const confirmBorrow = async (req, res) => {
   const { borrowId } = req.body;
@@ -241,45 +243,61 @@ export const confirmBorrow = async (req, res) => {
 
   try {
     const db = await connectDB();
-    
-    // Find the approved request for the authenticated user
-    const borrow = await db.collection('borrows').findOne({
-      _id: new ObjectId(borrowId),
-      userId: req.user.id,
-      status: 'approved',
-      returnedAt: null
-    });
 
-    if (!borrow) {
+    if (!isValidUUID(borrowId)) {
       return res.status(404).json({ message: 'No approved request found for confirmation' });
     }
 
-    // Check book availability again
-    const book = await db.collection('books').findOne({ id: borrow.bookId });
-    if (!book || book.copies <= 0) {
-      return res.status(400).json({ message: 'No copies available for confirmation' });
-    }
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
 
-    // Update to borrowed status and set current date
-    await db.collection('borrows').updateOne(
-      { _id: borrow._id },
-      {
-        $set: {
-          status: 'borrowed',
-          borrowedAt: new Date(),
-        },
+      const borrowRes = await client.query(
+        `SELECT * FROM borrows
+         WHERE _id = $1 AND user_id = $2 AND status = 'approved' AND returned_at IS NULL
+         FOR UPDATE`,
+        [borrowId, req.user.id]
+      );
+      const borrow = borrowRes.rows[0];
+
+      if (!borrow) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'No approved request found for confirmation' });
       }
-    );
 
-    // Reduce book copies in inventory
-    await db.collection('books').updateOne(
-      { id: borrow.bookId },
-      { $inc: { copies: -1 } }
-    );
+      const bookRes = await client.query(
+        'SELECT copies FROM books WHERE id = $1 FOR UPDATE',
+        [borrow.book_id]
+      );
+      const book = bookRes.rows[0];
+      if (!book || book.copies <= 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ message: 'No copies available for confirmation' });
+      }
+
+      await client.query(
+        `UPDATE borrows
+         SET status = 'borrowed', borrowed_at = NOW(), updated_at = NOW()
+         WHERE _id = $1`,
+        [borrow._id]
+      );
+
+      await client.query(
+        'UPDATE books SET copies = copies - 1, updated_at = NOW() WHERE id = $1',
+        [borrow.book_id]
+      );
+
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
+    }
 
     res.json({
       message: 'Book confirmed and borrowed successfully',
-      status: 'borrowed'
+      status: 'borrowed',
     });
   } catch (e) {
     console.error(e);
@@ -297,62 +315,77 @@ export const librarianBorrowBook = async (req, res) => {
   try {
     const db = await connectDB();
 
-    // Get user with role
-    const user = await db.collection('users').findOne({
-      id: value.userId,
-      username: value.username,
-    });
+    const userRes = await db.query(
+      'SELECT id, username, role FROM users WHERE id = $1 AND username = $2 LIMIT 1',
+      [value.userId, value.username]
+    );
+    const user = userRes.rows[0];
     if (!user) return res.status(404).json({ message: 'Invalid user ID or username' });
 
-    const book = await db.collection('books').findOne({
-      id: value.bookId,
-      name: value.bookName,
-    });
+    const bookRes = await db.query(
+      'SELECT id, name, title, copies FROM books WHERE id = $1 AND name = $2 LIMIT 1',
+      [value.bookId, value.bookName]
+    );
+    const book = bookRes.rows[0];
     if (!book) return res.status(404).json({ message: 'Invalid book ID or name' });
 
-    // Check if user already has an active borrow
-    const existing = await db.collection('borrows').findOne({
-      userId: value.userId,
-      status: 'borrowed',
-      returnedAt: null,
-    });
-    if (existing) return res.status(400).json({ 
-      message: 'User already has a borrowed book' 
-    });
-
-    // Check book availability
-    if (book.copies <= 0) return res.status(400).json({ 
-      message: 'No copies available' 
-    });
-
-    // Create borrow record with userType
-    const borrowRecord = {
-      userId: value.userId,
-      username: value.username,
-      bookId: value.bookId,
-      bookName: value.bookName,
-      bookTitle: book.title,
-      userType: user.role || 'student',
-      borrowedAt: new Date(),
-      dueDate: new Date(value.dueDate),
-      returnedAt: null,
-      fine: 0,
-      status: 'borrowed',
-      approvedBy: req.user.id,
-      approvedAt: new Date(),
-      requestedBy: req.user.id,
-    };
-
-    await db.collection('borrows').insertOne(borrowRecord);
-    await db.collection('books').updateOne(
-      { id: value.bookId }, 
-      { $inc: { copies: -1 } }
+    const existingRes = await db.query(
+      `SELECT 1 FROM borrows
+       WHERE user_id = $1 AND status = 'borrowed' AND returned_at IS NULL
+       LIMIT 1`,
+      [value.userId]
     );
+    if (existingRes.rowCount > 0) {
+      return res.status(400).json({ message: 'User already has a borrowed book' });
+    }
 
-    res.status(201).json({ 
-      message: 'Book borrowed successfully', 
-      borrow: borrowRecord,
-      finePolicy: user.role === 'teacher' ? '2 days grace period' : '1 day grace period'
+    if (book.copies <= 0) {
+      return res.status(400).json({ message: 'No copies available' });
+    }
+
+    const client = await db.connect();
+    let insertedRow;
+    try {
+      await client.query('BEGIN');
+
+      const insertRes = await client.query(
+        `INSERT INTO borrows (
+           user_id, username, book_id, book_name, book_title, user_type,
+           borrowed_at, due_date, returned_at, fine, status,
+           approved_by, approved_at, requested_by, requested_at, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, NULL, 0, 'borrowed', $8, NOW(), $9, NOW(), NOW(), NOW())
+         RETURNING *`,
+        [
+          value.userId,
+          value.username,
+          value.bookId,
+          value.bookName,
+          book.title,
+          user.role || 'student',
+          new Date(value.dueDate),
+          req.user.id,
+          req.user.id,
+        ]
+      );
+      insertedRow = insertRes.rows[0];
+
+      await client.query(
+        'UPDATE books SET copies = copies - 1, updated_at = NOW() WHERE id = $1',
+        [value.bookId]
+      );
+
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    res.status(201).json({
+      message: 'Book borrowed successfully',
+      borrow: mapBorrow(insertedRow),
+      finePolicy: user.role === 'teacher' ? '2 days grace period' : '1 day grace period',
     });
   } catch (e) {
     console.error(e);
@@ -369,47 +402,56 @@ export const returnBook = async (req, res) => {
 
   try {
     const db = await connectDB();
-    
-    // Find active borrow
-    const borrow = await db.collection('borrows').findOne({
-      userId: value.userId,
-      bookId: value.bookId,
-      status: 'borrowed',
-      returnedAt: null,
-    });
-    
-    if (!borrow) return res.status(404).json({ 
-      message: 'No active borrow found' 
-    });
+    const client = await db.connect();
 
-    // Calculate fine based on user type
-    const fine = calculateFine(borrow.dueDate, borrow.userType);
+    let borrow;
+    let fine;
     const now = new Date();
 
-    // Update borrow record
-    await db.collection('borrows').updateOne(
-      { _id: borrow._id },
-      { 
-        $set: { 
-          returnedAt: now, 
-          fine,
-          status: 'returned' 
-        } 
+    try {
+      await client.query('BEGIN');
+
+      const borrowRes = await client.query(
+        `SELECT * FROM borrows
+         WHERE user_id = $1 AND book_id = $2 AND status = 'borrowed' AND returned_at IS NULL
+         FOR UPDATE`,
+        [value.userId, value.bookId]
+      );
+      borrow = borrowRes.rows[0];
+
+      if (!borrow) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'No active borrow found' });
       }
-    );
 
-    // Return book copy
-    await db.collection('books').updateOne(
-      { id: value.bookId },
-      { $inc: { copies: 1 } }
-    );
+      fine = calculateFine(borrow.due_date, borrow.user_type);
 
-    res.json({ 
-      message: 'Returned successfully', 
+      await client.query(
+        `UPDATE borrows
+         SET returned_at = $1, fine = $2, status = 'returned', updated_at = NOW()
+         WHERE _id = $3`,
+        [now, fine, borrow._id]
+      );
+
+      await client.query(
+        'UPDATE books SET copies = copies + 1, updated_at = NOW() WHERE id = $1',
+        [value.bookId]
+      );
+
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    res.json({
+      message: 'Returned successfully',
       fine,
-      userType: borrow.userType,
-      daysLate: Math.ceil((now - new Date(borrow.dueDate)) / (1000 * 60 * 60 * 24)),
-      gracePeriod: borrow.userType === 'teacher' ? 2 : 1
+      userType: borrow.user_type,
+      daysLate: Math.ceil((now - new Date(borrow.due_date)) / (1000 * 60 * 60 * 24)),
+      gracePeriod: borrow.user_type === 'teacher' ? 2 : 1,
     });
   } catch (e) {
     console.error(e);
@@ -425,41 +467,54 @@ export const deleteBorrow = async (req, res) => {
     const db = await connectDB();
     const { id } = req.params;
 
-    // Validate ObjectId
-    if (!ObjectId.isValid(id)) {
+    if (!isValidUUID(id)) {
       return res.status(400).json({ message: 'Invalid borrow ID format' });
     }
 
-    // Find the borrow record
-    const borrow = await db.collection('borrows').findOne({
-      _id: new ObjectId(id)
-    });
-    
-    if (!borrow) {
-      return res.status(404).json({ message: 'Borrow record not found' });
-    }
+    const client = await db.connect();
+    let returnedCopy = false;
 
-    // Check if book is currently borrowed (not returned)
-    if (borrow.status === 'borrowed' && !borrow.returnedAt) {
-      // Return the book copy to inventory
-      await db.collection('books').updateOne(
-        { id: borrow.bookId },
-        { $inc: { copies: 1 } }
+    try {
+      await client.query('BEGIN');
+
+      const borrowRes = await client.query(
+        'SELECT * FROM borrows WHERE _id = $1 FOR UPDATE',
+        [id]
       );
+      const borrow = borrowRes.rows[0];
+
+      if (!borrow) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Borrow record not found' });
+      }
+
+      if (borrow.status === 'borrowed' && !borrow.returned_at) {
+        returnedCopy = true;
+        if (borrow.book_id) {
+          await client.query(
+            'UPDATE books SET copies = copies + 1, updated_at = NOW() WHERE id = $1',
+            [borrow.book_id]
+          );
+        }
+      }
+
+      const deleteRes = await client.query('DELETE FROM borrows WHERE _id = $1', [id]);
+      if (deleteRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Borrow record not found' });
+      }
+
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
     }
 
-    // Delete the borrow record
-    const result = await db.collection('borrows').deleteOne({ 
-      _id: new ObjectId(id) 
-    });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).json({ message: 'Borrow record not found' });
-    }
-
-    res.json({ 
+    res.json({
       message: 'Borrow record deleted successfully',
-      returnedCopy: borrow.status === 'borrowed' && !borrow.returnedAt
+      returnedCopy,
     });
   } catch (e) {
     console.error(e);
@@ -475,47 +530,59 @@ export const getAllBorrows = async (req, res) => {
     const db = await connectDB();
     const { page = 1, limit = 10, search = '', status, userType } = req.query;
 
-    const query = search
-      ? {
-        $or: [
-          { userId: { $regex: search, $options: 'i' } },
-          { username: { $regex: search, $options: 'i' } },
-          { bookId: { $regex: search, $options: 'i' } },
-          { bookName: { $regex: search, $options: 'i' } },
-          { bookTitle: { $regex: search, $options: 'i' } },
-        ],
-      }
-      : {};
+    const conditions = [];
+    const params = [];
+
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(COALESCE(user_id, '') ILIKE $${idx} OR username ILIKE $${idx} OR COALESCE(book_id, '') ILIKE $${idx} OR book_name ILIKE $${idx} OR book_title ILIKE $${idx})`
+      );
+    }
 
     if (status) {
-      query.status = status;
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
     }
 
     if (userType) {
-      query.userType = userType;
+      params.push(userType);
+      conditions.push(`user_type = $${params.length}`);
     }
 
-    const borrows = await db
-      .collection('borrows')
-      .find(query)
-      .sort({ requestedAt: -1, borrowedAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const pageNum = +page;
+    const limitNum = +limit;
+    const offset = (pageNum - 1) * limitNum;
 
-    // Add live fine for borrowed (not returned) records
-    const enriched = borrows.map(b => ({
-      ...b,
-      fine: b.status === 'borrowed' ? calculateFine(b.dueDate, b.userType) : (b.fine || 0),
-    }));
+    const countRes = await db.query(
+      `SELECT COUNT(*)::int AS total FROM borrows ${whereClause}`,
+      params
+    );
+    const total = countRes.rows[0].total;
 
-    const total = await db.collection('borrows').countDocuments(query);
-    
-    res.json({ 
-      borrows: enriched, 
-      total, 
-      page: +page, 
-      limit: +limit 
+    const listParams = [...params, limitNum, offset];
+    const borrowsRes = await db.query(
+      `SELECT * FROM borrows ${whereClause}
+       ORDER BY requested_at DESC NULLS LAST, borrowed_at DESC NULLS LAST
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    );
+
+    const enriched = borrowsRes.rows.map((row) => {
+      const b = mapBorrow(row);
+      return {
+        ...b,
+        fine: b.status === 'borrowed' ? calculateFine(b.dueDate, b.userType) : (b.fine || 0),
+      };
+    });
+
+    res.json({
+      borrows: enriched,
+      total,
+      page: pageNum,
+      limit: limitNum,
     });
   } catch (e) {
     console.error(e);
@@ -524,59 +591,63 @@ export const getAllBorrows = async (req, res) => {
 };
 
 /* --------------------------------------------------------------
-   GET MY BORROW – Teacher views their active borrow (using auth)
+   GET MY BORROW – Teacher/Student views active borrow
    -------------------------------------------------------------- */
 export const getMyBorrow = async (req, res) => {
   try {
     const db = await connectDB();
-    
-    // Get user from authentication middleware (req.user)
+
     const userId = req.user.id;
     const username = req.user.username;
-    
+
     if (!userId || !username) {
       return res.status(401).json({ message: 'User not authenticated' });
     }
-    
-    // Only return if status is 'borrowed' (approved and not returned)
-    const borrow = await db.collection('borrows').findOne({
-      userId: userId,
-      username: username,
-      status: 'borrowed',
-      returnedAt: null,
-    });
-    
-    if (!borrow) {
-      // Check if user has pending or approved requests
-      const pendingRequest = await db.collection('borrows').findOne({
-        userId: userId,
-        username: username,
-        status: { $in: ['pending', 'approved'] },
-        returnedAt: null,
-      });
-      
-      if (pendingRequest) {
-        return res.status(200).json({ 
-          message: pendingRequest.status === 'approved' ? 'Your request is approved! Please confirm borrowing.' : 'Your request is pending approval',
+
+    const borrowRes = await db.query(
+      `SELECT * FROM borrows
+       WHERE user_id = $1 AND username = $2 AND status = 'borrowed' AND returned_at IS NULL
+       LIMIT 1`,
+      [userId, username]
+    );
+    const borrowRow = borrowRes.rows[0];
+
+    if (!borrowRow) {
+      const pendingRes = await db.query(
+        `SELECT * FROM borrows
+         WHERE user_id = $1 AND username = $2 AND status IN ('pending', 'approved') AND returned_at IS NULL
+         LIMIT 1`,
+        [userId, username]
+      );
+      const pendingRow = pendingRes.rows[0];
+
+      if (pendingRow) {
+        const pendingRequest = mapBorrow(pendingRow);
+        return res.status(200).json({
+          message:
+            pendingRequest.status === 'approved'
+              ? 'Your request is approved! Please confirm borrowing.'
+              : 'Your request is pending approval',
           request: pendingRequest,
           status: pendingRequest.status,
-          userType: req.user.role || 'teacher'
+          userType: req.user.role || 'teacher',
         });
       }
-      
-      return res.status(404).json({ 
-        message: 'No active borrow or pending request found' 
+
+      return res.status(404).json({
+        message: 'No active borrow or pending request found',
       });
     }
 
+    const borrow = mapBorrow(borrowRow);
     const fine = calculateFine(borrow.dueDate, req.user.role || 'teacher');
     const enriched = { ...borrow, fine, userType: req.user.role || 'teacher' };
-    
-    res.json({ 
+
+    res.json({
       borrow: enriched,
       status: 'borrowed',
       userType: req.user.role || 'teacher',
-      finePolicy: req.user.role === 'teacher' ? '2 days grace period' : '1 day grace period'
+      finePolicy: req.user.role === 'teacher' ? '2 days grace period' : '1 day grace period',
     });
   } catch (e) {
     console.error(e);
@@ -585,36 +656,28 @@ export const getMyBorrow = async (req, res) => {
 };
 
 /* --------------------------------------------------------------
-   GET MY REQUESTS – Teacher views all their requests (using auth)
+   GET MY REQUESTS – User views all their requests
    -------------------------------------------------------------- */
 export const getMyRequests = async (req, res) => {
   try {
     const db = await connectDB();
-    
-    // Get user from authentication middleware
+
     const userId = req.user.id;
-    
     if (!userId) {
       return res.status(401).json({ message: 'User not authenticated' });
     }
-    
-    const requests = await db
-      .collection('borrows')
-      .find({ 
-        userId,
-        $or: [
-          { status: 'pending' },
-          { status: 'approved' },
-          { status: 'rejected' }
-        ]
-      })
-      .sort({ requestedAt: -1 })
-      .toArray();
-    
-    res.json({ 
-      requests,
+
+    const requestsRes = await db.query(
+      `SELECT * FROM borrows
+       WHERE user_id = $1 AND status IN ('pending', 'approved', 'rejected')
+       ORDER BY requested_at DESC NULLS LAST`,
+      [userId]
+    );
+
+    res.json({
+      requests: requestsRes.rows.map(mapBorrow),
       userType: req.user.role || 'teacher',
-      finePolicy: req.user.role === 'teacher' ? '2 days grace period' : '1 day grace period'
+      finePolicy: req.user.role === 'teacher' ? '2 days grace period' : '1 day grace period',
     });
   } catch (e) {
     console.error(e);
@@ -631,11 +694,12 @@ export const getFinePolicy = async (req, res) => {
       userType: req.user.role || 'teacher',
       gracePeriod: req.user.role === 'teacher' ? 2 : 1,
       finePerDay: 10,
-      description: req.user.role === 'teacher' 
-        ? '2 days grace period, then 10 ETB per day' 
-        : '1 day grace period, then 10 ETB per day'
+      description:
+        req.user.role === 'teacher'
+          ? '2 days grace period, then 10 ETB per day'
+          : '1 day grace period, then 10 ETB per day',
     };
-    
+
     res.json(policy);
   } catch (e) {
     console.error(e);

@@ -1,379 +1,229 @@
 // models/commentModel.js
 import { v4 as uuidv4 } from 'uuid';
+import { mapComment } from '../utils/mappers.js';
 
-/**
- * Comment Model
- * Contains all database queries for comment operations
- * This follows the same structure as your existing code
- */
 export class CommentModel {
   constructor(db) {
     this.db = db;
-    this.collection = db.collection('comments');
   }
 
-  /**
-   * Helper: Generate unique comment ID
-   */
   generateId() {
     const d = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const r = uuidv4().slice(0, 8).toUpperCase();
     return `C-${d}-${r}`;
   }
 
-  /**
-   * Create new comment
-   */
   async create(userId, username, comment, userRole) {
-    if (!userId || !username || !comment) {
-      throw new Error('All fields required');
-    }
-
-    const newComment = {
-      id: this.generateId(),
-      userId,
-      username,
-      role: userRole,
-      comment,
-      createdAt: new Date(),
-      readByAdmin: false, // ← UNREAD
-    };
-
-    const result = await this.collection.insertOne(newComment);
-    return { ...newComment, _id: result.insertedId };
+    if (!userId || !username || !comment) throw new Error('All fields required');
+    const res = await this.db.query(
+      `INSERT INTO comments (id, user_id, username, role, comment, read_by_admin, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, FALSE, NOW(), NOW())
+       RETURNING *`,
+      [this.generateId(), userId, username, userRole, comment]
+    );
+    return mapComment(res.rows[0]);
   }
 
-  /**
-   * Get all comments with pagination and search
-   */
   async getAll({ page = 1, limit = 10, search = '' }) {
-    const query = search
-      ? {
-          $or: [
-            { userId: { $regex: search, $options: 'i' } },
-            { username: { $regex: search, $options: 'i' } },
-            { comment: { $regex: search, $options: 'i' } },
-          ],
-        }
-      : {};
-
-    const comments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
+    const params = [];
+    let where = '';
+    if (search) {
+      params.push(`%${search}%`);
+      where = `WHERE (COALESCE(user_id, '') ILIKE $1 OR username ILIKE $1 OR comment ILIKE $1)`;
+    }
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM comments ${where}`, params);
+    const total = countRes.rows[0].total;
+    const listRes = await this.db.query(
+      `SELECT * FROM comments ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
     return {
-      comments,
+      comments: listRes.rows.map(mapComment),
       total,
       page,
       limit,
-      totalPages: Math.ceil(total / limit)
+      totalPages: Math.ceil(total / limit),
     };
   }
 
-  /**
-   * Get unread comments count
-   */
   async getUnreadCount() {
-    return await this.collection.countDocuments({ readByAdmin: false });
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM comments WHERE read_by_admin = FALSE');
+    return res.rows[0].count;
   }
 
-  /**
-   * Mark all comments as read
-   */
   async markAllAsRead() {
-    const result = await this.collection.updateMany(
-      { readByAdmin: false },
-      { $set: { readByAdmin: true } }
+    const res = await this.db.query(
+      'UPDATE comments SET read_by_admin = TRUE, updated_at = NOW() WHERE read_by_admin = FALSE'
     );
-
-    return {
-      modifiedCount: result.modifiedCount,
-      matchedCount: result.matchedCount,
-      success: result.modifiedCount > 0
-    };
+    return { modifiedCount: res.rowCount, matchedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Mark specific comment as read
-   */
   async markAsRead(commentId) {
-    const result = await this.collection.updateOne(
-      { id: commentId },
-      { $set: { readByAdmin: true } }
+    const res = await this.db.query(
+      'UPDATE comments SET read_by_admin = TRUE, updated_at = NOW() WHERE id = $1',
+      [commentId]
     );
-
-    return {
-      modifiedCount: result.modifiedCount,
-      matchedCount: result.matchedCount,
-      success: result.matchedCount > 0
-    };
+    return { modifiedCount: res.rowCount, matchedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Get comments by user ID
-   */
   async getByUser(userId, page = 1, limit = 10) {
-    const query = { userId };
-
-    const comments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      comments,
-      total,
-      page,
-      limit
-    };
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM comments WHERE user_id = $1', [userId]);
+    const listRes = await this.db.query(
+      'SELECT * FROM comments WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [userId, limit, offset]
+    );
+    return { comments: listRes.rows.map(mapComment), total: countRes.rows[0].total, page, limit };
   }
 
-  /**
-   * Get comments by username
-   */
   async getByUsername(username, page = 1, limit = 10) {
-    const query = { username };
-
-    const comments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      comments,
-      total,
-      page,
-      limit
-    };
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM comments WHERE username = $1', [username]);
+    const listRes = await this.db.query(
+      'SELECT * FROM comments WHERE username = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [username, limit, offset]
+    );
+    return { comments: listRes.rows.map(mapComment), total: countRes.rows[0].total, page, limit };
   }
 
-  /**
-   * Get comments by role
-   */
   async getByRole(role, page = 1, limit = 10) {
-    const query = { role };
-
-    const comments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      comments,
-      total,
-      page,
-      limit
-    };
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM comments WHERE role = $1', [role]);
+    const listRes = await this.db.query(
+      'SELECT * FROM comments WHERE role = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [role, limit, offset]
+    );
+    return { comments: listRes.rows.map(mapComment), total: countRes.rows[0].total, page, limit };
   }
 
-  /**
-   * Delete comment by ID
-   */
   async deleteById(commentId) {
-    const result = await this.collection.deleteOne({ id: commentId });
-
-    return {
-      deletedCount: result.deletedCount,
-      success: result.deletedCount > 0
-    };
+    const res = await this.db.query('DELETE FROM comments WHERE id = $1', [commentId]);
+    return { deletedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Get comment statistics
-   */
   async getStatistics() {
-    const totalComments = await this.collection.countDocuments();
-    const unreadComments = await this.collection.countDocuments({ readByAdmin: false });
-    const readComments = totalComments - unreadComments;
+    const [totalRes, unreadRes, byRoleRes, dailyRes, recentRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM comments'),
+      this.db.query('SELECT COUNT(*)::int AS count FROM comments WHERE read_by_admin = FALSE'),
+      this.db.query('SELECT role AS _id, COUNT(*)::int AS count FROM comments GROUP BY role ORDER BY count DESC'),
+      this.db.query(
+        `SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS _id,
+                COUNT(*)::int AS count,
+                SUM(CASE WHEN read_by_admin = FALSE THEN 1 ELSE 0 END)::int AS unread
+         FROM comments
+         GROUP BY _id
+         ORDER BY _id DESC
+         LIMIT 7`
+      ),
+      this.db.query('SELECT * FROM comments ORDER BY created_at DESC LIMIT 5'),
+    ]);
 
-    const byRole = await this.collection.aggregate([
-      { $group: { _id: '$role', count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
-
-    const dailyStats = await this.collection.aggregate([
-      {
-        $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
-          count: { $sum: 1 },
-          unread: {
-            $sum: { $cond: [{ $eq: ['$readByAdmin', false] }, 1, 0] }
-          }
-        }
-      },
-      { $sort: { _id: -1 } },
-      { $limit: 7 }
-    ]).toArray();
-
-    const recentComments = await this.collection
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .toArray();
+    const totalComments = totalRes.rows[0].count;
+    const unreadComments = unreadRes.rows[0].count;
 
     return {
       totalComments,
       unreadComments,
-      readComments,
-      byRole,
-      dailyStats,
-      recentComments,
-      lastUpdated: new Date()
+      readComments: totalComments - unreadComments,
+      byRole: byRoleRes.rows,
+      dailyStats: dailyRes.rows,
+      recentComments: recentRes.rows.map(mapComment),
+      lastUpdated: new Date(),
     };
   }
 
-  /**
-   * Search comments with advanced filters
-   */
   async searchComments(searchTerm, filters = {}, page = 1, limit = 10) {
-    const query = {};
+    const conditions = [];
+    const params = [];
 
-    // Text search
     if (searchTerm) {
-      query.$or = [
-        { userId: { $regex: searchTerm, $options: 'i' } },
-        { username: { $regex: searchTerm, $options: 'i' } },
-        { comment: { $regex: searchTerm, $options: 'i' } },
-        { role: { $regex: searchTerm, $options: 'i' } }
-      ];
+      params.push(`%${searchTerm}%`);
+      const i = params.length;
+      conditions.push(`(COALESCE(user_id, '') ILIKE $${i} OR username ILIKE $${i} OR comment ILIKE $${i} OR role ILIKE $${i})`);
     }
-
-    // Additional filters
     if (filters.role) {
-      query.role = filters.role;
+      params.push(filters.role);
+      conditions.push(`role = $${params.length}`);
     }
-
     if (filters.readStatus !== undefined) {
-      query.readByAdmin = filters.readStatus;
+      params.push(Boolean(filters.readStatus));
+      conditions.push(`read_by_admin = $${params.length}`);
+    }
+    if (filters.startDate) {
+      params.push(new Date(filters.startDate));
+      conditions.push(`created_at >= $${params.length}`);
+    }
+    if (filters.endDate) {
+      params.push(new Date(filters.endDate));
+      conditions.push(`created_at <= $${params.length}`);
     }
 
-    if (filters.startDate || filters.endDate) {
-      query.createdAt = {};
-      if (filters.startDate) {
-        query.createdAt.$gte = new Date(filters.startDate);
-      }
-      if (filters.endDate) {
-        query.createdAt.$lte = new Date(filters.endDate);
-      }
-    }
-
-    const comments = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (page - 1) * limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM comments ${where}`, params);
+    const listRes = await this.db.query(
+      `SELECT * FROM comments ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
     return {
-      comments,
-      total,
+      comments: listRes.rows.map(mapComment),
+      total: countRes.rows[0].total,
       page,
       limit,
-      filters
+      filters,
     };
   }
 
-  /**
-   * Get comments count by date range
-   */
   async getCountByDateRange(startDate, endDate) {
-    const query = {
-      createdAt: {
-        $gte: new Date(startDate),
-        $lte: new Date(endDate)
-      }
-    };
-
-    const total = await this.collection.countDocuments(query);
-    const unread = await this.collection.countDocuments({
-      ...query,
-      readByAdmin: false
-    });
-
-    return {
-      total,
-      unread,
-      read: total - unread,
-      startDate,
-      endDate
-    };
-  }
-
-  /**
-   * Bulk update comments
-   */
-  async bulkUpdate(updates) {
-    const bulkOperations = updates.map(update => ({
-      updateOne: {
-        filter: { id: update.id },
-        update: { $set: update.data }
-      }
-    }));
-
-    if (bulkOperations.length === 0) {
-      return { modifiedCount: 0 };
-    }
-
-    const result = await this.collection.bulkWrite(bulkOperations);
-    return result;
-  }
-
-  /**
-   * Get comment by ID
-   */
-  async getById(commentId) {
-    return await this.collection.findOne({ id: commentId });
-  }
-
-  /**
-   * Update comment
-   */
-  async updateComment(commentId, updateData) {
-    const result = await this.collection.updateOne(
-      { id: commentId },
-      { 
-        $set: {
-          ...updateData,
-          updatedAt: new Date()
-        }
-      }
+    const res = await this.db.query(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN read_by_admin = FALSE THEN 1 ELSE 0 END)::int AS unread
+       FROM comments
+       WHERE created_at >= $1 AND created_at <= $2`,
+      [new Date(startDate), new Date(endDate)]
     );
+    const total = res.rows[0].total;
+    const unread = res.rows[0].unread || 0;
+    return { total, unread, read: total - unread, startDate, endDate };
+  }
 
-    return {
-      matchedCount: result.matchedCount,
-      modifiedCount: result.modifiedCount,
-      success: result.matchedCount > 0
-    };
+  async bulkUpdate(updates) {
+    if (!updates || updates.length === 0) return { modifiedCount: 0 };
+    let modifiedCount = 0;
+    for (const update of updates) {
+      const res = await this.updateComment(update.id, update.data);
+      modifiedCount += res.modifiedCount;
+    }
+    return { modifiedCount };
+  }
+
+  async getById(commentId) {
+    const res = await this.db.query('SELECT * FROM comments WHERE id = $1 LIMIT 1', [commentId]);
+    return mapComment(res.rows[0]);
+  }
+
+  async updateComment(commentId, updateData) {
+    const map = { comment: 'comment', readByAdmin: 'read_by_admin', role: 'role' };
+    const sets = ['updated_at = NOW()'];
+    const params = [];
+    for (const [k, col] of Object.entries(map)) {
+      if (updateData[k] !== undefined) {
+        params.push(updateData[k]);
+        sets.push(`${col} = $${params.length}`);
+      }
+    }
+    params.push(commentId);
+    const res = await this.db.query(
+      `UPDATE comments SET ${sets.join(', ')} WHERE id = $${params.length}`,
+      params
+    );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount, success: res.rowCount > 0 };
   }
 }
 
-/**
- * Initialize and export the CommentModel instance
- */
 export function initCommentModel(db) {
   return new CommentModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default CommentModel;

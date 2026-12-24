@@ -1,277 +1,250 @@
 // models/authModel.js
+import { mapUser } from '../utils/mappers.js';
 
-/**
- * User Model for Authentication
- * This model represents the users collection in MongoDB
- * It follows the same structure as your existing database schema
- */
 export class UserModel {
   constructor(db) {
-    this.collection = db.collection('users');
+    this.db = db;
   }
 
-  /**
-   * Find user by ID
-   */
   async findById(id) {
-    return await this.collection.findOne({ id });
+    const res = await this.db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [id]);
+    return mapUser(res.rows[0], { includePassword: true, includeInternalId: true });
   }
 
-  /**
-   * Find user by username
-   */
   async findByUsername(username) {
-    return await this.collection.findOne({ username });
+    const res = await this.db.query('SELECT * FROM users WHERE username = $1 LIMIT 1', [username]);
+    return mapUser(res.rows[0], { includePassword: true, includeInternalId: true });
   }
 
-  /**
-   * Find user by email
-   */
   async findByEmail(email) {
-    return await this.collection.findOne({ email });
+    const res = await this.db.query('SELECT * FROM users WHERE email = $1 LIMIT 1', [email]);
+    return mapUser(res.rows[0], { includePassword: true, includeInternalId: true });
   }
 
-  /**
-   * Find user by ID or username
-   */
   async findByIdOrUsername(id, username) {
-    return await this.collection.findOne({
-      $or: [{ id }, { username }]
-    });
+    const res = await this.db.query(
+      'SELECT * FROM users WHERE id = $1 OR username = $2 LIMIT 1',
+      [id, username]
+    );
+    return mapUser(res.rows[0], { includePassword: true, includeInternalId: true });
   }
 
-  /**
-   * Find user by ID and username (both required)
-   */
   async findByIdAndUsername(id, username) {
-    return await this.collection.findOne({
-      id,
-      username
-    });
+    const res = await this.db.query(
+      'SELECT * FROM users WHERE id = $1 AND username = $2 LIMIT 1',
+      [id, username]
+    );
+    return mapUser(res.rows[0], { includePassword: true, includeInternalId: true });
   }
 
-  /**
-   * Find user by ID and email
-   */
   async findByIdAndEmail(id, email) {
-    return await this.collection.findOne({
-      id,
-      email
-    });
+    const res = await this.db.query(
+      'SELECT * FROM users WHERE id = $1 AND email = $2 LIMIT 1',
+      [id, email]
+    );
+    return mapUser(res.rows[0], { includePassword: true, includeInternalId: true });
   }
 
-  /**
-   * Check if username or email exists (excluding current user)
-   */
   async checkUsernameEmailExists(username, email, excludeId = null) {
-    const query = {
-      $or: [
-        { username },
-        { email }
-      ]
-    };
-
-    if (excludeId) {
-      query.id = { $ne: excludeId };
-    }
-
-    return await this.collection.findOne(query);
+    const res = excludeId
+      ? await this.db.query(
+          'SELECT * FROM users WHERE (username = $1 OR email = $2) AND id <> $3 LIMIT 1',
+          [username, email, excludeId]
+        )
+      : await this.db.query(
+          'SELECT * FROM users WHERE username = $1 OR email = $2 LIMIT 1',
+          [username, email]
+        );
+    return mapUser(res.rows[0], { includeInternalId: true });
   }
 
-  /**
-   * Create new user (for admin registration)
-   */
   async create(userData) {
-    const result = await this.collection.insertOne(userData);
-    return { ...userData, _id: result.insertedId };
+    const res = await this.db.query(
+      `INSERT INTO users (id, username, email, name, role, department, password, password_changed, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
+       RETURNING *`,
+      [
+        userData.id,
+        userData.username || null,
+        userData.email || null,
+        userData.name,
+        userData.role,
+        userData.department || '',
+        userData.password,
+        Boolean(userData.passwordChanged),
+        userData.status || 'active',
+      ]
+    );
+    return mapUser(res.rows[0], { includeInternalId: true });
   }
 
-  /**
-   * Update user by ID
-   */
   async updateById(id, updateData) {
-    const result = await this.collection.updateOne(
-      { id },
-      { $set: { ...updateData, updatedAt: new Date() } }
+    const map = {
+      name: 'name',
+      username: 'username',
+      email: 'email',
+      role: 'role',
+      department: 'department',
+      status: 'status',
+      password: 'password',
+      passwordChanged: 'password_changed',
+      isPasswordResetting: 'is_password_resetting',
+      otp: 'otp',
+      otpExpires: 'otp_expires',
+    };
+    const sets = ['updated_at = NOW()'];
+    const params = [];
+    for (const [k, col] of Object.entries(map)) {
+      if (updateData[k] !== undefined) {
+        params.push(updateData[k]);
+        sets.push(`${col} = $${params.length}`);
+      }
+    }
+    params.push(id);
+    const res = await this.db.query(
+      `UPDATE users SET ${sets.join(', ')} WHERE id = $${params.length}`,
+      params
     );
-    return result;
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
   }
 
-  /**
-   * Update user password
-   */
   async updatePassword(id, hashedPassword) {
-    return await this.collection.updateOne(
-      { id },
-      { 
-        $set: { 
-          password: hashedPassword, 
-          passwordChanged: true,
-          updatedAt: new Date()
-        },
-        $unset: { 
-          isPasswordResetting: "",
-          otp: "", 
-          otpExpires: "" 
-        }
-      }
+    const res = await this.db.query(
+      `UPDATE users
+       SET password = $1, password_changed = TRUE, is_password_resetting = FALSE,
+           otp = NULL, otp_expires = NULL, updated_at = NOW()
+       WHERE id = $2`,
+      [hashedPassword, id]
     );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
   }
 
-  /**
-   * Update username
-   */
   async updateUsername(id, newUsername) {
-    return await this.collection.updateOne(
-      { id },
-      { $set: { username: newUsername, updatedAt: new Date() } }
+    const res = await this.db.query(
+      'UPDATE users SET username = $1, updated_at = NOW() WHERE id = $2',
+      [newUsername, id]
     );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
   }
 
-  /**
-   * Set OTP for password reset
-   */
   async setOTP(email, otp, otpExpires) {
-    return await this.collection.updateOne(
-      { email },
-      { $set: { otp, otpExpires, updatedAt: new Date() } }
+    const res = await this.db.query(
+      'UPDATE users SET otp = $1, otp_expires = $2, updated_at = NOW() WHERE email = $3',
+      [otp, otpExpires, email]
     );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
   }
 
-  /**
-   * Verify OTP
-   */
   async verifyOTP(email, otp) {
-    return await this.collection.findOne({
-      email,
-      otp,
-      otpExpires: { $gt: new Date() }
-    });
+    const res = await this.db.query(
+      'SELECT * FROM users WHERE email = $1 AND otp = $2 AND otp_expires > NOW() LIMIT 1',
+      [email, otp]
+    );
+    return mapUser(res.rows[0], { includeInternalId: true });
   }
 
-  /**
-   * Set password reset flag
-   */
   async setPasswordResetFlag(userId) {
-    return await this.collection.updateOne(
-      { _id: userId },
-      { $set: { isPasswordResetting: true, updatedAt: new Date() } }
+    const res = await this.db.query(
+      'UPDATE users SET is_password_resetting = TRUE, updated_at = NOW() WHERE _id = $1',
+      [userId]
     );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
   }
 
-  /**
-   * Clear OTP data
-   */
   async clearOTP(email) {
-    return await this.collection.updateOne(
-      { email },
-      { 
-        $unset: { otp: "", otpExpires: "" },
-        $set: { updatedAt: new Date() }
-      }
+    const res = await this.db.query(
+      'UPDATE users SET otp = NULL, otp_expires = NULL, updated_at = NOW() WHERE email = $1',
+      [email]
     );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
   }
 
-  /**
-   * Find user for password reset verification
-   */
   async findForPasswordReset(email, otp) {
-    return await this.collection.findOne({
-      email,
-      otp,
-      otpExpires: { $gt: new Date() }
-    });
+    return this.verifyOTP(email, otp);
   }
 
-  /**
-   * Get all users with pagination (for admin)
-   */
   async getAllUsers(page = 1, limit = 10, filters = {}) {
-    const skip = (page - 1) * limit;
-    
-    const query = {};
-    if (filters.role) query.role = filters.role;
-    if (filters.status) query.status = filters.status;
+    const conditions = [];
+    const params = [];
+
+    if (filters.role) {
+      params.push(filters.role);
+      conditions.push(`role = $${params.length}`);
+    }
+    if (filters.status) {
+      params.push(filters.status);
+      conditions.push(`status = $${params.length}`);
+    }
     if (filters.search) {
-      query.$or = [
-        { username: { $regex: filters.search, $options: 'i' } },
-        { email: { $regex: filters.search, $options: 'i' } },
-        { name: { $regex: filters.search, $options: 'i' } }
-      ];
+      params.push(`%${filters.search}%`);
+      const i = params.length;
+      conditions.push(`(COALESCE(username, '') ILIKE $${i} OR COALESCE(email, '') ILIKE $${i} OR name ILIKE $${i})`);
     }
 
-    const users = await this.collection
-      .find(query)
-      .skip(skip)
-      .limit(limit)
-      .toArray();
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (page - 1) * limit;
 
-    const total = await this.collection.countDocuments(query);
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM users ${where}`, params);
+    const total = countRes.rows[0].total;
+
+    const listRes = await this.db.query(
+      `SELECT * FROM users ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
 
     return {
-      users,
+      users: listRes.rows.map((r) => mapUser(r)),
       total,
       page,
-      totalPages: Math.ceil(total / limit)
+      totalPages: Math.ceil(total / limit),
     };
   }
 
-  /**
-   * Count total users
-   */
   async countUsers(filters = {}) {
-    const query = {};
-    if (filters.role) query.role = filters.role;
-    if (filters.status) query.status = filters.status;
-    
-    return await this.collection.countDocuments(query);
-  }
-
-  /**
-   * Update user status (activate/deactivate)
-   */
-  async updateStatus(id, status) {
-    return await this.collection.updateOne(
-      { id },
-      { $set: { status, updatedAt: new Date() } }
-    );
-  }
-
-  /**
-   * Delete user by ID
-   */
-  async deleteById(id) {
-    return await this.collection.deleteOne({ id });
-  }
-
-  /**
-   * Check if user exists by ID
-   */
-  async existsById(id) {
-    const count = await this.collection.countDocuments({ id });
-    return count > 0;
-  }
-
-  /**
-   * Find user by token payload (for JWT verification)
-   */
-  async findByTokenPayload(userId, username = null) {
-    const query = { id: userId };
-    if (username) {
-      query.username = username;
+    const conditions = [];
+    const params = [];
+    if (filters.role) {
+      params.push(filters.role);
+      conditions.push(`role = $${params.length}`);
     }
-    return await this.collection.findOne(query);
+    if (filters.status) {
+      params.push(filters.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const res = await this.db.query(`SELECT COUNT(*)::int AS count FROM users ${where}`, params);
+    return res.rows[0].count;
+  }
+
+  async updateStatus(id, status) {
+    const extra = status === 'deactive' ? ', deactivated_at = NOW()' : '';
+    const res = await this.db.query(
+      `UPDATE users SET status = $1, updated_at = NOW()${extra} WHERE id = $2`,
+      [status, id]
+    );
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
+  }
+
+  async deleteById(id) {
+    const res = await this.db.query('DELETE FROM users WHERE id = $1', [id]);
+    return { deletedCount: res.rowCount };
+  }
+
+  async existsById(id) {
+    const res = await this.db.query('SELECT 1 FROM users WHERE id = $1 LIMIT 1', [id]);
+    return res.rowCount > 0;
+  }
+
+  async findByTokenPayload(userId, username = null) {
+    const res = username
+      ? await this.db.query('SELECT * FROM users WHERE id = $1 AND username = $2 LIMIT 1', [userId, username])
+      : await this.db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    return mapUser(res.rows[0], { includeInternalId: true });
   }
 }
 
-/**
- * Initialize and export the UserModel instance
- */
 export function initUserModel(db) {
   return new UserModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default UserModel;

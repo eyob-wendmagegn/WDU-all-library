@@ -1,19 +1,14 @@
 // models/translationModel.js
+import { mapTranslation } from '../utils/mappers.js';
 
-/**
- * Translation Model
- * Contains all database queries for translation operations
- * This follows the same structure as your existing code
- */
 export class TranslationModel {
   constructor(db) {
     this.db = db;
-    this.collection = db.collection('translations');
     this.DEFAULT_TRANSLATIONS = [
       {
         lang: 'en',
+        name: 'English',
         data: {
-          // === CORE ===
           welcome: 'Welcome back!',
           library: 'Library Management System',
           getStarted: 'Get Started',
@@ -63,12 +58,12 @@ export class TranslationModel {
           copyright: 'Woldia University Library System © 2025',
           minChars: 'Minimum 6 characters',
           email: 'Email',
-        }
+        },
       },
       {
         lang: 'am',
+        name: 'Amharic',
         data: {
-          // === CORE (Amharic) ===
           welcome: 'እንኳን ደህና መጡ!',
           library: 'የቤተ መጻሕፍት አስተዳደር ሲስተም',
           getStarted: 'ይጀምሩ',
@@ -118,466 +113,286 @@ export class TranslationModel {
           copyright: 'ወልዲያ ዩኒቨርሲቲ ቤተ መጻሕፍት ሲስተም © 2025',
           minChars: 'ቢያንስ 6 ፊደላት',
           email: 'ኢሜይል',
-        }
-      }
+        },
+      },
     ];
   }
 
-  /**
-   * Get translations for a specific language
-   */
   async getTranslations(lang) {
-    // Validate language
     if (!['en', 'am'].includes(lang)) {
       throw new Error('Invalid language. Supported languages: en, am');
     }
 
-    // Try to get from database first
-    let translationDoc = await this.collection.findOne({ lang });
-    
-    if (!translationDoc) {
-      // If not found in DB, use default and save to DB
-      const defaultTranslation = this.DEFAULT_TRANSLATIONS.find(t => t.lang === lang);
-      if (defaultTranslation) {
-        // Save to database for future use
-        await this.collection.insertOne({
-          ...defaultTranslation,
-          createdAt: new Date(),
-          updatedAt: new Date()
-        });
-        translationDoc = defaultTranslation;
-      }
-    }
+    const res = await this.db.query('SELECT data FROM translations WHERE lang = $1 LIMIT 1', [lang]);
+    if (res.rowCount > 0) return res.rows[0].data || {};
 
-    if (!translationDoc) {
-      throw new Error('Language not found');
-    }
+    const def = this.DEFAULT_TRANSLATIONS.find((t) => t.lang === lang);
+    if (!def) throw new Error('Language not found');
 
-    return translationDoc.data || {};
+    await this.db.query(
+      `INSERT INTO translations (lang, name, data, created_at, updated_at)
+       VALUES ($1, $2, $3::jsonb, NOW(), NOW())
+       ON CONFLICT (lang) DO NOTHING`,
+      [def.lang, def.name, JSON.stringify(def.data)]
+    );
+    return def.data;
   }
 
-  /**
-   * Get all available languages
-   */
   async getAvailableLanguages() {
-    const languages = await this.collection
-      .find({})
-      .project({ lang: 1, name: 1, _id: 0 })
-      .toArray();
-    
-    // If no languages in DB, return defaults
-    if (languages.length === 0) {
-      return this.DEFAULT_TRANSLATIONS.map(t => ({
-        lang: t.lang,
-        name: t.lang === 'en' ? 'English' : 'Amharic'
-      }));
+    const res = await this.db.query('SELECT lang, name FROM translations ORDER BY lang ASC');
+    if (res.rowCount === 0) {
+      return this.DEFAULT_TRANSLATIONS.map((t) => ({ lang: t.lang, name: t.name }));
     }
-    
-    // Add language names
-    return languages.map(lang => ({
-      ...lang,
-      name: lang.lang === 'en' ? 'English' : 
-            lang.lang === 'am' ? 'Amharic' : 
-            lang.lang.charAt(0).toUpperCase() + lang.lang.slice(1)
+    return res.rows.map((l) => ({
+      lang: l.lang,
+      name:
+        l.name ||
+        (l.lang === 'en' ? 'English' : l.lang === 'am' ? 'Amharic' : l.lang.charAt(0).toUpperCase() + l.lang.slice(1)),
     }));
   }
 
-  /**
-   * Update translations for a language
-   */
   async updateTranslations(lang, translations, updatedBy = null) {
     if (!lang || !translations || typeof translations !== 'object') {
       throw new Error('Invalid parameters');
     }
-
-    // Check if language exists
-    const existing = await this.collection.findOne({ lang });
-    
-    const translationData = {
-      lang,
-      data: translations,
-      updatedBy: updatedBy || 'system',
-      updatedAt: new Date()
-    };
-
-    let result;
-    if (existing) {
-      // Update existing
-      result = await this.collection.updateOne(
-        { lang },
-        { $set: translationData }
-      );
-    } else {
-      // Insert new
-      translationData.createdAt = new Date();
-      result = await this.collection.insertOne(translationData);
-    }
-
+    const existingRes = await this.db.query('SELECT 1 FROM translations WHERE lang = $1 LIMIT 1', [lang]);
+    const name = lang === 'en' ? 'English' : lang === 'am' ? 'Amharic' : lang.charAt(0).toUpperCase() + lang.slice(1);
+    const res = await this.db.query(
+      `INSERT INTO translations (lang, name, data, updated_by, created_at, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4, NOW(), NOW())
+       ON CONFLICT (lang) DO UPDATE
+       SET data = EXCLUDED.data, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [lang, name, JSON.stringify(translations), updatedBy || 'system']
+    );
     return {
       success: true,
-      operation: existing ? 'updated' : 'created',
+      operation: existingRes.rowCount > 0 ? 'updated' : 'created',
       lang,
-      modifiedCount: result.modifiedCount || 0
+      modifiedCount: res.rowCount,
     };
   }
 
-  /**
-   * Add new language
-   */
   async addLanguage(lang, translations, languageName = null) {
-    if (!lang || !translations) {
-      throw new Error('Language code and translations are required');
-    }
+    if (!lang || !translations) throw new Error('Language code and translations are required');
+    const existing = await this.db.query('SELECT 1 FROM translations WHERE lang = $1 LIMIT 1', [lang]);
+    if (existing.rowCount > 0) throw new Error(`Language '${lang}' already exists`);
 
-    // Check if language already exists
-    const existing = await this.collection.findOne({ lang });
-    if (existing) {
-      throw new Error(`Language '${lang}' already exists`);
-    }
-
-    const languageData = {
-      lang,
-      name: languageName || lang.charAt(0).toUpperCase() + lang.slice(1),
-      data: translations,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-
-    const result = await this.collection.insertOne(languageData);
-
+    const name = languageName || lang.charAt(0).toUpperCase() + lang.slice(1);
+    const res = await this.db.query(
+      `INSERT INTO translations (lang, name, data, created_at, updated_at)
+       VALUES ($1, $2, $3::jsonb, NOW(), NOW())
+       RETURNING *`,
+      [lang, name, JSON.stringify(translations)]
+    );
     return {
       success: true,
       message: `Language '${lang}' added successfully`,
-      language: { ...languageData, _id: result.insertedId }
+      language: mapTranslation(res.rows[0]),
     };
   }
 
-  /**
-   * Delete language
-   */
   async deleteLanguage(lang) {
-    if (!lang) {
-      throw new Error('Language code is required');
-    }
-
-    // Prevent deletion of default languages if needed
-    const protectedLanguages = ['en', 'am'];
-    if (protectedLanguages.includes(lang)) {
+    if (!lang) throw new Error('Language code is required');
+    if (['en', 'am'].includes(lang)) {
       throw new Error(`Language '${lang}' is protected and cannot be deleted`);
     }
-
-    const result = await this.collection.deleteOne({ lang });
-
+    const res = await this.db.query('DELETE FROM translations WHERE lang = $1', [lang]);
     return {
-      success: result.deletedCount > 0,
-      deletedCount: result.deletedCount,
-      message: result.deletedCount > 0 
-        ? `Language '${lang}' deleted successfully` 
-        : `Language '${lang}' not found`
+      success: res.rowCount > 0,
+      deletedCount: res.rowCount,
+      message: res.rowCount > 0 ? `Language '${lang}' deleted successfully` : `Language '${lang}' not found`,
     };
   }
 
-  /**
-   * Get translation keys and values for all languages
-   */
   async getAllTranslationsFormatted() {
-    const languages = await this.collection.find({}).toArray();
-    
-    // Create a map of all unique keys across languages
+    const res = await this.db.query('SELECT * FROM translations ORDER BY lang ASC');
+    const languages = res.rows.map(mapTranslation);
+
     const allKeys = new Set();
-    languages.forEach(lang => {
-      if (lang.data) {
-        Object.keys(lang.data).forEach(key => allKeys.add(key));
-      }
+    languages.forEach((l) => {
+      if (l.data) Object.keys(l.data).forEach((k) => allKeys.add(k));
     });
-    
-    // Format as array of objects for easy display/editing
-    const formatted = Array.from(allKeys).map(key => {
+
+    const formatted = Array.from(allKeys).map((key) => {
       const keyData = { key };
-      languages.forEach(lang => {
-        keyData[lang.lang] = lang.data?.[key] || '';
+      languages.forEach((l) => {
+        keyData[l.lang] = l.data?.[key] || '';
       });
       return keyData;
     });
-    
+
     return {
       keys: formatted,
-      languages: languages.map(l => ({ lang: l.lang, name: l.name || l.lang })),
+      languages: languages.map((l) => ({ lang: l.lang, name: l.name || l.lang })),
       totalKeys: allKeys.size,
-      totalLanguages: languages.length
+      totalLanguages: languages.length,
     };
   }
 
-  /**
-   * Search translations
-   */
   async searchTranslations(searchTerm, lang = null) {
-    const query = {};
-    
-    if (lang) {
-      query.lang = lang;
-    }
-    
-    const languages = await this.collection.find(query).toArray();
-    
+    const res = lang
+      ? await this.db.query('SELECT * FROM translations WHERE lang = $1', [lang])
+      : await this.db.query('SELECT * FROM translations');
+    const needle = searchTerm.toLowerCase();
     const results = [];
-    
-    languages.forEach(language => {
-      if (language.data) {
-        Object.entries(language.data).forEach(([key, value]) => {
-          if (
-            key.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            value.toLowerCase().includes(searchTerm.toLowerCase())
-          ) {
-            results.push({
-              lang: language.lang,
-              key,
-              value,
-              matches: {
-                key: key.toLowerCase().includes(searchTerm.toLowerCase()),
-                value: value.toLowerCase().includes(searchTerm.toLowerCase())
-              }
-            });
-          }
-        });
-      }
+
+    res.rows.forEach((language) => {
+      const data = language.data || {};
+      Object.entries(data).forEach(([key, value]) => {
+        const keyMatch = key.toLowerCase().includes(needle);
+        const valMatch = String(value).toLowerCase().includes(needle);
+        if (keyMatch || valMatch) {
+          results.push({
+            lang: language.lang,
+            key,
+            value,
+            matches: { key: keyMatch, value: valMatch },
+          });
+        }
+      });
     });
-    
-    return {
-      results,
-      total: results.length,
-      searchTerm,
-      langFilter: lang
-    };
+
+    return { results, total: results.length, searchTerm, langFilter: lang };
   }
 
-  /**
-   * Get translation statistics
-   */
   async getTranslationStats() {
-    const languages = await this.collection.find({}).toArray();
-    
-    const stats = languages.map(lang => {
-      const keyCount = lang.data ? Object.keys(lang.data).length : 0;
+    const res = await this.db.query('SELECT * FROM translations ORDER BY lang ASC');
+    const languages = res.rows.map(mapTranslation);
+    const totalKeys = new Set();
+
+    const stats = languages.map((l) => {
+      const keys = l.data ? Object.keys(l.data) : [];
+      keys.forEach((k) => totalKeys.add(k));
       return {
-        lang: lang.lang,
-        name: lang.name || lang.lang,
-        keyCount,
-        lastUpdated: lang.updatedAt || lang.createdAt,
-        completeness: keyCount > 0 ? 'Complete' : 'Empty'
+        lang: l.lang,
+        name: l.name || l.lang,
+        keyCount: keys.length,
+        lastUpdated: l.updatedAt || l.createdAt,
+        completeness: keys.length > 0 ? 'Complete' : 'Empty',
       };
     });
-    
-    const totalKeys = new Set();
-    languages.forEach(lang => {
-      if (lang.data) {
-        Object.keys(lang.data).forEach(key => totalKeys.add(key));
-      }
-    });
-    
+
     return {
       totalLanguages: languages.length,
       totalKeys: totalKeys.size,
       languages: stats,
-      lastUpdated: new Date()
+      lastUpdated: new Date(),
     };
   }
 
-  /**
-   * Export translations as JSON
-   */
   async exportTranslations(format = 'json') {
-    const languages = await this.collection.find({}).toArray();
-    
+    if (format !== 'json') throw new Error(`Format '${format}' not supported`);
+    const res = await this.db.query('SELECT lang, data FROM translations ORDER BY lang ASC');
     const exportData = {};
-    languages.forEach(lang => {
-      exportData[lang.lang] = lang.data || {};
+    res.rows.forEach((l) => {
+      exportData[l.lang] = l.data || {};
     });
-    
-    if (format === 'json') {
-      return {
-        format: 'json',
-        data: exportData,
-        timestamp: new Date().toISOString()
-      };
-    }
-    
-    // Could add other formats like CSV, XLIFF, etc.
-    throw new Error(`Format '${format}' not supported`);
+    return { format: 'json', data: exportData, timestamp: new Date().toISOString() };
   }
 
-  /**
-   * Import translations from JSON
-   */
   async importTranslations(importData, merge = true, importedBy = null) {
-    if (!importData || typeof importData !== 'object') {
-      throw new Error('Invalid import data');
-    }
-    
+    if (!importData || typeof importData !== 'object') throw new Error('Invalid import data');
     const results = [];
-    
+
     for (const [lang, translations] of Object.entries(importData)) {
-      if (typeof translations !== 'object') {
-        results.push({
-          lang,
-          success: false,
-          error: 'Invalid translations format'
-        });
+      if (!translations || typeof translations !== 'object') {
+        results.push({ lang, success: false, error: 'Invalid translations format' });
         continue;
       }
-      
+
       try {
-        const existing = await this.collection.findOne({ lang });
-        
+        const existingRes = await this.db.query('SELECT data FROM translations WHERE lang = $1 LIMIT 1', [lang]);
+        const existing = existingRes.rows[0];
+
         if (existing && merge) {
-          // Merge with existing
-          const mergedData = { ...existing.data, ...translations };
-          await this.collection.updateOne(
-            { lang },
-            { 
-              $set: { 
-                data: mergedData,
-                updatedBy: importedBy || 'import',
-                updatedAt: new Date()
-              } 
-            }
+          const merged = { ...(existing.data || {}), ...translations };
+          await this.db.query(
+            'UPDATE translations SET data = $1::jsonb, updated_by = $2, updated_at = NOW() WHERE lang = $3',
+            [JSON.stringify(merged), importedBy || 'import', lang]
           );
           results.push({
             lang,
             success: true,
             operation: 'merged',
             keysAdded: Object.keys(translations).length,
-            totalKeys: Object.keys(mergedData).length
+            totalKeys: Object.keys(merged).length,
           });
         } else {
-          // Replace or create new
-          const langData = {
+          await this.updateTranslations(lang, translations, importedBy || 'import');
+          results.push({
             lang,
-            data: translations,
-            updatedBy: importedBy || 'import',
-            updatedAt: new Date()
-          };
-          
-          if (existing) {
-            await this.collection.updateOne(
-              { lang },
-              { $set: langData }
-            );
-            results.push({
-              lang,
-              success: true,
-              operation: 'replaced',
-              keysAdded: Object.keys(translations).length
-            });
-          } else {
-            langData.createdAt = new Date();
-            await this.collection.insertOne(langData);
-            results.push({
-              lang,
-              success: true,
-              operation: 'created',
-              keysAdded: Object.keys(translations).length
-            });
-          }
+            success: true,
+            operation: existing ? 'replaced' : 'created',
+            keysAdded: Object.keys(translations).length,
+          });
         }
       } catch (error) {
-        results.push({
-          lang,
-          success: false,
-          error: error.message
-        });
+        results.push({ lang, success: false, error: error.message });
       }
     }
-    
+
     return {
       success: true,
       results,
       totalProcessed: results.length,
-      successful: results.filter(r => r.success).length,
-      failed: results.filter(r => !r.success).length
+      successful: results.filter((r) => r.success).length,
+      failed: results.filter((r) => !r.success).length,
     };
   }
 
-  /**
-   * Get missing translations for a language
-   */
   async getMissingTranslations(lang) {
-    // Get all languages to find all keys
-    const languages = await this.collection.find({}).toArray();
-    
-    // Find all unique keys across all languages
+    const res = await this.db.query('SELECT lang, data FROM translations');
     const allKeys = new Set();
-    languages.forEach(l => {
-      if (l.data) {
-        Object.keys(l.data).forEach(key => allKeys.add(key));
-      }
+    res.rows.forEach((l) => {
+      if (l.data) Object.keys(l.data).forEach((k) => allKeys.add(k));
     });
-    
-    // Get target language
-    const targetLang = await this.collection.findOne({ lang });
-    const targetKeys = targetLang?.data ? Object.keys(targetLang.data) : [];
-    
-    // Find missing keys
-    const missingKeys = Array.from(allKeys).filter(key => !targetKeys.includes(key));
-    
-    // Get English values as reference for missing keys
-    const english = await this.collection.findOne({ lang: 'en' });
+
+    const target = res.rows.find((l) => l.lang === lang);
+    const targetKeys = target?.data ? Object.keys(target.data) : [];
+    const missingKeys = Array.from(allKeys).filter((k) => !targetKeys.includes(k));
+    const english = res.rows.find((l) => l.lang === 'en');
     const referenceValues = {};
-    
-    missingKeys.forEach(key => {
-      referenceValues[key] = english?.data?.[key] || '';
+    missingKeys.forEach((k) => {
+      referenceValues[k] = english?.data?.[k] || '';
     });
-    
+
     return {
       lang,
       missingCount: missingKeys.length,
       totalKeys: allKeys.size,
       missingKeys,
       referenceValues,
-      completeness: targetKeys.length > 0 
-        ? ((targetKeys.length / allKeys.size) * 100).toFixed(1) + '%' 
-        : '0%'
+      completeness:
+        allKeys.size > 0 && targetKeys.length > 0
+          ? ((targetKeys.length / allKeys.size) * 100).toFixed(1) + '%'
+          : '0%',
     };
   }
 
-  /**
-   * Initialize default translations
-   */
   async initializeDefaultTranslations() {
     const initialized = [];
-    
-    for (const defaultLang of this.DEFAULT_TRANSLATIONS) {
-      const existing = await this.collection.findOne({ lang: defaultLang.lang });
-      
-      if (!existing) {
-        await this.collection.insertOne({
-          ...defaultLang,
-          name: defaultLang.lang === 'en' ? 'English' : 'Amharic',
-          createdAt: new Date(),
-          updatedAt: new Date()
-        });
-        initialized.push(defaultLang.lang);
-      }
+    for (const def of this.DEFAULT_TRANSLATIONS) {
+      const res = await this.db.query(
+        `INSERT INTO translations (lang, name, data, created_at, updated_at)
+         VALUES ($1, $2, $3::jsonb, NOW(), NOW())
+         ON CONFLICT (lang) DO NOTHING`,
+        [def.lang, def.name, JSON.stringify(def.data)]
+      );
+      if (res.rowCount > 0) initialized.push(def.lang);
     }
-    
     return {
       success: true,
       initialized,
-      message: initialized.length > 0 
-        ? `Initialized languages: ${initialized.join(', ')}` 
-        : 'All default languages already exist'
+      message:
+        initialized.length > 0
+          ? `Initialized languages: ${initialized.join(', ')}`
+          : 'All default languages already exist',
     };
   }
 }
 
-/**
- * Initialize and export the TranslationModel instance
- */
 export function initTranslationModel(db) {
   return new TranslationModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default TranslationModel;

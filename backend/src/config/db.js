@@ -1,73 +1,86 @@
-// config/db.js
-import { MongoClient } from 'mongodb';
+// src/config/db.js
+import pg from 'pg';
+import fs from 'fs/promises';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { hashPassword } from '../utils/hash.js';
 
 dotenv.config();
 
-const uri = process.env.MONGODB_URI;
-let client;
-let db;
+const { Pool } = pg;
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+if (!process.env.DATABASE_URL) {
+  console.warn('⚠️  DATABASE_URL is not set in environment variables.');
+}
+
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+});
+
+let initialized = false;
+
+export async function initSchema() {
+  const schemaPath = path.join(__dirname, '..', 'schema.sql');
+  const schemaSql = await fs.readFile(schemaPath, 'utf8');
+  await pool.query(schemaSql);
+}
+
+export async function query(text, params) {
+  return pool.query(text, params);
+}
 
 export async function connectDB() {
-  if (db) {
-    console.log('Using existing database connection');
-    return db;
+  if (initialized) {
+    return pool;
   }
-  
+
   try {
-    client = new MongoClient(uri);
-    await client.connect();
-    
-    // Get database name from URI
-    const dbName = new URL(uri).pathname.replace('/', '') || 'libDB2';
-    db = client.db(dbName);
-    
-    console.log(`✅ MongoDB connected to database: "${db.databaseName}"`);
-    
-    // Create admin user if it doesn't exist (runs only once)
-    await createAdminUser(db);
-    
-    return db;
+    // Verify connection
+    const res = await pool.query('SELECT current_database() AS db');
+    const dbName = res.rows[0]?.db || 'postgresql';
+    console.log(`✅ Neon PostgreSQL connected to database: "${dbName}"`);
+
+    // Ensure schema tables exist
+    await initSchema();
+
+    // Ensure default admin user exists on first startup
+    await createAdminUser();
+
+    initialized = true;
+    return pool;
   } catch (error) {
-    console.error('❌ MongoDB connection failed:', error.message);
+    console.error('❌ PostgreSQL connection failed:', error.message);
     throw error;
   }
 }
 
 // Create admin user on first startup
-async function createAdminUser(db) {
+async function createAdminUser() {
   try {
-    const usersCollection = db.collection('users');
-    
-    // Check if admin already exists
-    const existingAdmin = await usersCollection.findOne({ 
-      id: '000000' 
-    });
-    
-    if (existingAdmin) {
+    const existing = await pool.query(
+      'SELECT id FROM users WHERE id = $1 LIMIT 1',
+      ['000000']
+    );
+
+    if (existing.rowCount > 0) {
       console.log('✅ Admin user already exists');
       return;
     }
-    
-    // Hash default password
+
     const hashedPassword = await hashPassword('admin123');
-    
-    // Create admin user WITHOUT username and email
-    const adminUser = {
-      id: '000000',
-      name: 'Admin',
-      role: 'admin',
-      department: 'Administration',
-      password: hashedPassword,
-      passwordChanged: true,
-      status: 'active',
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-    
-    await usersCollection.insertOne(adminUser);
-    
+
+    await pool.query(
+      `INSERT INTO users (id, name, role, department, password, password_changed, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+       ON CONFLICT (id) DO NOTHING`,
+      ['000000', 'Admin', 'admin', 'Administration', hashedPassword, true, 'active']
+    );
+
     console.log('=========================================');
     console.log('✅ ADMIN USER CREATED SUCCESSFULLY');
     console.log('=========================================');
@@ -78,12 +91,14 @@ async function createAdminUser(db) {
     console.log('=========================================');
     console.log('Note: Admin will set username/email on first login');
     console.log('=========================================');
-    
   } catch (error) {
     console.log('Note: Could not create admin user (might already exist):', error.message);
   }
 }
 
 export async function closeDB() {
-  if (client) await client.close();
+  initialized = false;
+  await pool.end();
 }
+
+export default pool;

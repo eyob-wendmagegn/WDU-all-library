@@ -1,431 +1,262 @@
 // models/newsModel.js
 import { v4 as uuidv4 } from 'uuid';
+import { mapNews } from '../utils/mappers.js';
 
-/**
- * News Model
- * Contains all database queries for news operations
- * This follows the same structure as your existing code
- */
 export class NewsModel {
   constructor(db) {
     this.db = db;
-    this.collection = db.collection('news');
   }
 
-  /**
-   * Helper: Generate unique news ID
-   */
   generateId() {
     const d = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const r = uuidv4().slice(0, 8).toUpperCase();
     return `N-${d}-${r}`;
   }
 
-  /**
-   * Create new news post
-   */
   async create(role, news, createdBy = null) {
     if (!role || !news || news.trim().length < 5) {
       throw new Error('Role and news (min 5 chars) required');
     }
-
-    const newsData = {
-      id: this.generateId(),
-      role: role === 'all' ? ['librarian', 'teacher', 'student'] : [role],
-      news: news.trim(),
-      createdAt: new Date(),
-      readBy: [],
-      createdBy: createdBy || null,
-      updatedAt: new Date()
-    };
-
-    const result = await this.collection.insertOne(newsData);
-    return { ...newsData, _id: result.insertedId };
+    const roles = role === 'all' ? ['librarian', 'teacher', 'student'] : [role];
+    const res = await this.db.query(
+      `INSERT INTO news (id, role, news, read_by, created_by, created_at, updated_at)
+       VALUES ($1, $2::text[], $3, ARRAY[]::text[], $4, NOW(), NOW())
+       RETURNING *`,
+      [this.generateId(), roles, news.trim(), createdBy || null]
+    );
+    return mapNews(res.rows[0]);
   }
 
-  /**
-   * Get news with pagination, role filter, and search
-   */
   async getByRole(role, { page = 1, limit = 10, search = '' }) {
-    const query = {
-      role: { $in: [role] }
-    };
-
+    const params = [role];
+    const conditions = ['$1 = ANY(role)'];
     if (search) {
-      query.news = { $regex: search, $options: 'i' };
+      params.push(`%${search}%`);
+      conditions.push(`news ILIKE $${params.length}`);
     }
+    const where = `WHERE ${conditions.join(' AND ')}`;
+    const offset = (+page - 1) * +limit;
 
-    const news = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM news ${where}`, params);
+    const total = countRes.rows[0].total;
+    const listRes = await this.db.query(
+      `SELECT * FROM news ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, +limit, offset]
+    );
     return {
-      news,
+      news: listRes.rows.map(mapNews),
       total,
       page: +page,
       limit: +limit,
-      totalPages: Math.ceil(total / +limit)
+      totalPages: Math.ceil(total / +limit),
     };
   }
 
-  /**
-   * Get unread news count for user
-   */
   async getUnreadCount(role, userId) {
-    if (!role || !userId) {
-      throw new Error('role and userId required');
-    }
-
-    return await this.collection.countDocuments({
-      role: { $in: [role] },
-      readBy: { $nin: [userId] },
-    });
+    if (!role || !userId) throw new Error('role and userId required');
+    const res = await this.db.query(
+      'SELECT COUNT(*)::int AS count FROM news WHERE $1 = ANY(role) AND NOT ($2 = ANY(read_by))',
+      [role, userId]
+    );
+    return res.rows[0].count;
   }
 
-  /**
-   * Mark news as read for user
-   */
   async markAsRead(userId) {
-    if (!userId) {
-      throw new Error('userId required');
-    }
-
-    const result = await this.collection.updateMany(
-      { readBy: { $nin: [userId] } },
-      { $addToSet: { readBy: userId } }
+    if (!userId) throw new Error('userId required');
+    const res = await this.db.query(
+      `UPDATE news SET read_by = array_append(read_by, $1), updated_at = NOW() WHERE NOT ($1 = ANY(read_by))`,
+      [userId]
     );
-
-    return {
-      modifiedCount: result.modifiedCount,
-      matchedCount: result.matchedCount,
-      success: result.modifiedCount > 0
-    };
+    return { modifiedCount: res.rowCount, matchedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Mark specific news as read for user
-   */
   async markNewsAsRead(newsId, userId) {
-    const result = await this.collection.updateOne(
-      { id: newsId },
-      { $addToSet: { readBy: userId } }
+    const res = await this.db.query(
+      `UPDATE news SET read_by = array_append(read_by, $1), updated_at = NOW()
+       WHERE id = $2 AND NOT ($1 = ANY(read_by))`,
+      [userId, newsId]
     );
-
-    return {
-      modifiedCount: result.modifiedCount,
-      matchedCount: result.matchedCount,
-      success: result.matchedCount > 0
-    };
+    return { modifiedCount: res.rowCount, matchedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Get all news (admin only)
-   */
   async getAll({ page = 1, limit = 10, search = '', roleFilter = '' }) {
-    const query = {};
-
+    const conditions = [];
+    const params = [];
     if (search) {
-      query.$or = [
-        { news: { $regex: search, $options: 'i' } },
-        { id: { $regex: search, $options: 'i' } }
-      ];
+      params.push(`%${search}%`);
+      conditions.push(`(news ILIKE $${params.length} OR id ILIKE $${params.length})`);
     }
-
     if (roleFilter) {
-      query.role = { $in: [roleFilter] };
+      params.push(roleFilter);
+      conditions.push(`$${params.length} = ANY(role)`);
     }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (+page - 1) * +limit;
 
-    const news = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      news,
-      total,
-      page: +page,
-      limit: +limit
-    };
-  }
-
-  /**
-   * Get news by ID
-   */
-  async getById(newsId) {
-    return await this.collection.findOne({ id: newsId });
-  }
-
-  /**
-   * Update news
-   */
-  async update(newsId, updateData) {
-    const result = await this.collection.updateOne(
-      { id: newsId },
-      { 
-        $set: {
-          ...updateData,
-          updatedAt: new Date()
-        }
-      }
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM news ${where}`, params);
+    const listRes = await this.db.query(
+      `SELECT * FROM news ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, +limit, offset]
     );
-
-    return {
-      matchedCount: result.matchedCount,
-      modifiedCount: result.modifiedCount,
-      success: result.matchedCount > 0
-    };
+    return { news: listRes.rows.map(mapNews), total: countRes.rows[0].total, page: +page, limit: +limit };
   }
 
-  /**
-   * Delete news
-   */
+  async getById(newsId) {
+    const res = await this.db.query('SELECT * FROM news WHERE id = $1 LIMIT 1', [newsId]);
+    return mapNews(res.rows[0]);
+  }
+
+  async update(newsId, updateData) {
+    const sets = ['updated_at = NOW()'];
+    const params = [];
+    if (updateData.news !== undefined) {
+      params.push(updateData.news);
+      sets.push(`news = $${params.length}`);
+    }
+    if (updateData.role !== undefined) {
+      params.push(Array.isArray(updateData.role) ? updateData.role : [updateData.role]);
+      sets.push(`role = $${params.length}::text[]`);
+    }
+    params.push(newsId);
+    const res = await this.db.query(`UPDATE news SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount, success: res.rowCount > 0 };
+  }
+
   async delete(newsId) {
-    const result = await this.collection.deleteOne({ id: newsId });
-
-    return {
-      deletedCount: result.deletedCount,
-      success: result.deletedCount > 0
-    };
+    const res = await this.db.query('DELETE FROM news WHERE id = $1', [newsId]);
+    return { deletedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Get news statistics
-   */
   async getStatistics() {
-    const totalNews = await this.collection.countDocuments();
-    
-    const byRole = await this.collection.aggregate([
-      { $unwind: '$role' },
-      { $group: { _id: '$role', count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
-
-    const dailyStats = await this.collection.aggregate([
-      {
-        $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
-          count: { $sum: 1 }
-        }
-      },
-      { $sort: { _id: -1 } },
-      { $limit: 7 }
-    ]).toArray();
-
-    const recentNews = await this.collection
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .toArray();
-
-    // Get total unique readers
-    const allNews = await this.collection.find({}).toArray();
-    const uniqueReaders = new Set();
-    allNews.forEach(item => {
-      if (item.readBy && Array.isArray(item.readBy)) {
-        item.readBy.forEach(reader => uniqueReaders.add(reader));
-      }
-    });
+    const [totalRes, byRoleRes, dailyRes, recentRes, readersRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM news'),
+      this.db.query(
+        'SELECT r AS _id, COUNT(*)::int AS count FROM news, UNNEST(role) AS r GROUP BY r ORDER BY count DESC'
+      ),
+      this.db.query(
+        `SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS _id, COUNT(*)::int AS count
+         FROM news GROUP BY _id ORDER BY _id DESC LIMIT 7`
+      ),
+      this.db.query('SELECT * FROM news ORDER BY created_at DESC LIMIT 5'),
+      this.db.query('SELECT COUNT(DISTINCT reader)::int AS count FROM news, UNNEST(read_by) AS reader'),
+    ]);
 
     return {
-      totalNews,
-      byRole,
-      dailyStats,
-      recentNews,
-      totalReaders: uniqueReaders.size,
-      lastUpdated: new Date()
+      totalNews: totalRes.rows[0].count,
+      byRole: byRoleRes.rows,
+      dailyStats: dailyRes.rows,
+      recentNews: recentRes.rows.map(mapNews),
+      totalReaders: readersRes.rows[0].count,
+      lastUpdated: new Date(),
     };
   }
 
-  /**
-   * Get news for multiple roles
-   */
   async getForRoles(roles, page = 1, limit = 10) {
-    const query = {
-      role: { $in: roles }
-    };
-
-    const news = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      news,
-      total,
-      page: +page,
-      limit: +limit
-    };
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query(
+      'SELECT COUNT(*)::int AS total FROM news WHERE role && $1::text[]',
+      [roles]
+    );
+    const listRes = await this.db.query(
+      'SELECT * FROM news WHERE role && $1::text[] ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [roles, +limit, offset]
+    );
+    return { news: listRes.rows.map(mapNews), total: countRes.rows[0].total, page: +page, limit: +limit };
   }
 
-  /**
-   * Search news with advanced filters
-   */
   async searchNews(searchTerm, filters = {}, page = 1, limit = 10) {
-    const query = {};
+    const conditions = [];
+    const params = [];
 
-    // Text search
     if (searchTerm) {
-      query.$or = [
-        { news: { $regex: searchTerm, $options: 'i' } },
-        { id: { $regex: searchTerm, $options: 'i' } },
-        { createdBy: { $regex: searchTerm, $options: 'i' } }
-      ];
+      params.push(`%${searchTerm}%`);
+      const i = params.length;
+      conditions.push(`(news ILIKE $${i} OR id ILIKE $${i} OR COALESCE(created_by, '') ILIKE $${i})`);
     }
-
-    // Role filter
     if (filters.role && filters.role !== 'all') {
-      query.role = { $in: [filters.role] };
+      params.push(filters.role);
+      conditions.push(`$${params.length} = ANY(role)`);
     }
-
-    // Date range filter
-    if (filters.startDate || filters.endDate) {
-      query.createdAt = {};
-      if (filters.startDate) {
-        query.createdAt.$gte = new Date(filters.startDate);
-      }
-      if (filters.endDate) {
-        query.createdAt.$lte = new Date(filters.endDate);
-      }
+    if (filters.startDate) {
+      params.push(new Date(filters.startDate));
+      conditions.push(`created_at >= $${params.length}`);
     }
-
-    // Read status filter (requires userId)
+    if (filters.endDate) {
+      params.push(new Date(filters.endDate));
+      conditions.push(`created_at <= $${params.length}`);
+    }
     if (filters.userId && filters.readStatus !== undefined) {
-      if (filters.readStatus) {
-        query.readBy = { $in: [filters.userId] };
-      } else {
-        query.readBy = { $nin: [filters.userId] };
-      }
+      params.push(filters.userId);
+      conditions.push(
+        filters.readStatus
+          ? `$${params.length} = ANY(read_by)`
+          : `NOT ($${params.length} = ANY(read_by))`
+      );
     }
 
-    const news = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM news ${where}`, params);
+    const listRes = await this.db.query(
+      `SELECT * FROM news ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, +limit, offset]
+    );
     return {
-      news,
-      total,
+      news: listRes.rows.map(mapNews),
+      total: countRes.rows[0].total,
       page: +page,
       limit: +limit,
-      filters
+      filters,
     };
   }
 
-  /**
-   * Get popular news (most read)
-   */
   async getPopularNews(limit = 10) {
-    const news = await this.collection
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(100) // Get recent news first
-      .toArray();
-
-    // Sort by number of readers
-    const sortedNews = news.sort((a, b) => {
-      const aReaders = a.readBy ? a.readBy.length : 0;
-      const bReaders = b.readBy ? b.readBy.length : 0;
-      return bReaders - aReaders;
-    });
-
-    return sortedNews.slice(0, limit);
+    const res = await this.db.query(
+      'SELECT * FROM news ORDER BY array_length(read_by, 1) DESC NULLS LAST, created_at DESC LIMIT $1',
+      [limit]
+    );
+    return res.rows.map(mapNews);
   }
 
-  /**
-   * Get news by creator
-   */
   async getByCreator(createdBy, page = 1, limit = 10) {
-    const query = { createdBy };
-
-    const news = await this.collection
-      .find(query)
-      .sort({ createdAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
-    return {
-      news,
-      total,
-      page: +page,
-      limit: +limit
-    };
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query('SELECT COUNT(*)::int AS total FROM news WHERE created_by = $1', [createdBy]);
+    const listRes = await this.db.query(
+      'SELECT * FROM news WHERE created_by = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [createdBy, +limit, offset]
+    );
+    return { news: listRes.rows.map(mapNews), total: countRes.rows[0].total, page: +page, limit: +limit };
   }
 
-  /**
-   * Bulk update news
-   */
   async bulkUpdate(updates) {
-    const bulkOperations = updates.map(update => ({
-      updateOne: {
-        filter: { id: update.id },
-        update: { $set: update.data }
-      }
-    }));
-
-    if (bulkOperations.length === 0) {
-      return { modifiedCount: 0 };
+    if (!updates || updates.length === 0) return { modifiedCount: 0 };
+    let modifiedCount = 0;
+    for (const update of updates) {
+      const res = await this.update(update.id, update.data);
+      modifiedCount += res.modifiedCount;
     }
-
-    const result = await this.collection.bulkWrite(bulkOperations);
-    return result;
+    return { modifiedCount };
   }
 
-  /**
-   * Get news count by date range
-   */
   async getCountByDateRange(startDate, endDate) {
-    const query = {
-      createdAt: {
-        $gte: new Date(startDate),
-        $lte: new Date(endDate)
-      }
-    };
-
-    const total = await this.collection.countDocuments(query);
-    const byRole = await this.collection.aggregate([
-      { $match: query },
-      { $unwind: '$role' },
-      { $group: { _id: '$role', count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
-
-    return {
-      total,
-      byRole,
-      startDate,
-      endDate
-    };
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+    const [totalRes, byRoleRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM news WHERE created_at >= $1 AND created_at <= $2', [start, end]),
+      this.db.query(
+        `SELECT r AS _id, COUNT(*)::int AS count
+         FROM news, UNNEST(role) AS r
+         WHERE created_at >= $1 AND created_at <= $2
+         GROUP BY r ORDER BY count DESC`,
+        [start, end]
+      ),
+    ]);
+    return { total: totalRes.rows[0].count, byRole: byRoleRes.rows, startDate, endDate };
   }
 }
 
-/**
- * Initialize and export the NewsModel instance
- */
 export function initNewsModel(db) {
   return new NewsModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default NewsModel;

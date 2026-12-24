@@ -1,4 +1,4 @@
-//controllers/authController.js
+// controllers/authController.js
 import { connectDB } from '../config/db.js';
 import { comparePassword, hashPassword } from '../utils/hash.js';
 import jwt from 'jsonwebtoken';
@@ -20,29 +20,31 @@ export const firstLogin = async (req, res) => {
 
   try {
     const db = await connectDB();
-    
+
     // 1. Find the user based on ID (which Admin created)
-    const user = await db.collection('users').findOne({
-      id: value.id,
-    });
+    const userResult = await db.query(
+      'SELECT * FROM users WHERE id = $1 LIMIT 1',
+      [value.id]
+    );
+    const user = userResult.rows[0];
 
     if (!user) {
       return res.status(404).json({ message: 'ID not found. Please contact Admin.' });
     }
 
     // 2. If password is already changed, they should login normally
-    if (user.passwordChanged) {
+    if (user.password_changed) {
       return res.status(400).json({ message: 'Account already active. Please login.' });
     }
 
     // 3. Check if the requested Username or Email is already taken by ANOTHER user
-    const existingUser = await db.collection('users').findOne({
-      $or: [
-        { username: value.username },
-        { email: value.email }
-      ],
-      id: { $ne: value.id } // Exclude current user (in case they are retrying)
-    });
+    const existingResult = await db.query(
+      `SELECT username, email FROM users
+       WHERE (username = $1 OR email = $2) AND id <> $3
+       LIMIT 1`,
+      [value.username, value.email, value.id]
+    );
+    const existingUser = existingResult.rows[0];
 
     if (existingUser) {
       if (existingUser.username === value.username) {
@@ -54,15 +56,11 @@ export const firstLogin = async (req, res) => {
     }
 
     // 4. Update the user record with the self-registered Username and Email
-    // We do NOT set passwordChanged here; that happens in the next step (/change-password)
-    await db.collection('users').updateOne(
-      { id: value.id },
-      { 
-        $set: { 
-          username: value.username,
-          email: value.email 
-        } 
-      }
+    await db.query(
+      `UPDATE users
+       SET username = $1, email = $2, updated_at = NOW()
+       WHERE id = $3`,
+      [value.username, value.email, value.id]
     );
 
     // 5. Generate token using the NEW username and ID
@@ -97,27 +95,30 @@ export const changePassword = async (req, res) => {
 
   try {
     const db = await connectDB();
-    const user = await db.collection('users').findOne({
-      username: value.username,
-      id: value.id,
-    });
+    const userResult = await db.query(
+      'SELECT * FROM users WHERE username = $1 AND id = $2 LIMIT 1',
+      [value.username, value.id]
+    );
+    const user = userResult.rows[0];
 
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    // Modified Logic: Check if password changed AND user is NOT in reset mode
-    // If user.isPasswordResetting is true, we allow the change even if passwordChanged is true
-    if (user.passwordChanged && !user.isPasswordResetting) {
+    if (user.password_changed && !user.is_password_resetting) {
       return res.status(400).json({ message: 'Password already changed' });
     }
 
     const hashed = await hashPassword(value.newPassword);
 
-    await db.collection('users').updateOne(
-      { id: value.id },
-      { 
-        $set: { password: hashed, passwordChanged: true },
-        $unset: { isPasswordResetting: "", otp: "", otpExpires: "" } // Clean up reset flags
-      }
+    await db.query(
+      `UPDATE users
+       SET password = $1,
+           password_changed = TRUE,
+           is_password_resetting = FALSE,
+           otp = NULL,
+           otp_expires = NULL,
+           updated_at = NOW()
+       WHERE id = $2`,
+      [hashed, value.id]
     );
 
     res.json({ message: 'Password changed successfully!' });
@@ -141,7 +142,11 @@ export const login = async (req, res) => {
 
   try {
     const db = await connectDB();
-    const user = await db.collection('users').findOne({ username: value.username });
+    const userResult = await db.query(
+      'SELECT * FROM users WHERE username = $1 LIMIT 1',
+      [value.username]
+    );
+    const user = userResult.rows[0];
 
     if (!user) return res.status(401).json({ message: 'Invalid username or password' });
 
@@ -150,7 +155,7 @@ export const login = async (req, res) => {
       return res.status(403).json({ message: 'Your account is deactivated. Contact admin.' });
     }
 
-    if (!user.passwordChanged) {
+    if (!user.password_changed) {
       return res.status(403).json({ message: 'Please set your password using username + ID first.' });
     }
 
@@ -193,21 +198,21 @@ export const changePasswordAfterLogin = async (req, res) => {
   try {
     const db = await connectDB();
 
-    // req.user.id comes from protect middleware
-    const user = await db.collection('users').findOne({ id: req.user.id });
+    const userResult = await db.query(
+      'SELECT * FROM users WHERE id = $1 LIMIT 1',
+      [req.user.id]
+    );
+    const user = userResult.rows[0];
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    // Verify old password
     const isMatch = await comparePassword(value.oldPassword, user.password);
     if (!isMatch) return res.status(401).json({ message: 'Old password is incorrect' });
 
-    // Hash new password
     const hashed = await hashPassword(value.newPassword);
 
-    // Update password
-    await db.collection('users').updateOne(
-      { id: req.user.id },
-      { $set: { password: hashed } }
+    await db.query(
+      'UPDATE users SET password = $1, updated_at = NOW() WHERE id = $2',
+      [hashed, req.user.id]
     );
 
     res.json({ message: 'Password changed successfully!' });
@@ -230,24 +235,26 @@ export const forgotPassword = async (req, res) => {
 
   try {
     const db = await connectDB();
-    const user = await db.collection('users').findOne({ email: value.email });
+    const userResult = await db.query(
+      'SELECT * FROM users WHERE email = $1 LIMIT 1',
+      [value.email]
+    );
+    const user = userResult.rows[0];
 
     if (!user) {
-      // Return 404 if email not found in database
       return res.status(404).json({ message: 'No user found with this email address.' });
     }
 
-    // Generate 6-digit OTP
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = Date.now() + 10 * 60 * 1000; // 10 minutes from now
+    const otpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes from now
 
-    // Save OTP to user document
-    await db.collection('users').updateOne(
-      { email: value.email },
-      { $set: { otp, otpExpires } }
+    await db.query(
+      `UPDATE users
+       SET otp = $1, otp_expires = $2, updated_at = NOW()
+       WHERE email = $3`,
+      [otp, otpExpires, value.email]
     );
 
-    // Send Email
     const message = `
       <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #eee; border-radius: 10px;">
         <h2>Password Reset Request</h2>
@@ -268,14 +275,14 @@ export const forgotPassword = async (req, res) => {
       res.status(200).json({ message: 'OTP sent to your email.' });
     } catch (emailError) {
       console.error('Email send error:', emailError);
-      // Rollback OTP if email fails
-      await db.collection('users').updateOne(
-        { email: value.email },
-        { $unset: { otp: "", otpExpires: "" } }
+      await db.query(
+        `UPDATE users
+         SET otp = NULL, otp_expires = NULL, updated_at = NOW()
+         WHERE email = $1`,
+        [value.email]
       );
       return res.status(500).json({ message: 'Email could not be sent. Please check server logs.' });
     }
-
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Server error' });
@@ -296,36 +303,33 @@ export const verifyOtp = async (req, res) => {
 
   try {
     const db = await connectDB();
-    const user = await db.collection('users').findOne({ 
-      email: value.email,
-      otp: value.otp,
-      otpExpires: { $gt: Date.now() } // Check if OTP is not expired
-    });
+    const userResult = await db.query(
+      `SELECT * FROM users
+       WHERE email = $1 AND otp = $2 AND otp_expires > NOW()
+       LIMIT 1`,
+      [value.email, value.otp]
+    );
+    const user = userResult.rows[0];
 
     if (!user) {
       return res.status(400).json({ message: 'Invalid or expired OTP' });
     }
 
-    // OTP is valid. 
-    // Set a flag 'isPasswordResetting' to allow the changePassword endpoint to work
-    await db.collection('users').updateOne(
-      { _id: user._id },
-      { $set: { isPasswordResetting: true } }
+    await db.query(
+      'UPDATE users SET is_password_resetting = TRUE, updated_at = NOW() WHERE _id = $1',
+      [user._id]
     );
 
-    // Generate a token compatible with the /change-password page (username, userId)
-    // This allows the user to access the password reset screen
     const token = jwt.sign(
       { userId: user.id, username: user.username, action: 'reset-verified' },
       process.env.JWT_SECRET,
       { expiresIn: '15m' }
     );
 
-    res.status(200).json({ 
+    res.status(200).json({
       message: 'OTP verified successfully',
-      token // This token will be stored as 'changeToken' in frontend
+      token,
     });
-
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Server error' });
@@ -345,22 +349,20 @@ export const changeUsername = async (req, res) => {
 
   try {
     const db = await connectDB();
-    const { id } = req.user; // from protect middleware
+    const { id } = req.user;
 
-    // Check if new username is taken by ANYONE else
-    const existing = await db.collection('users').findOne({ 
-      username: value.newUsername,
-      id: { $ne: id } // Exclude self
-    });
+    const existing = await db.query(
+      'SELECT 1 FROM users WHERE username = $1 AND id <> $2 LIMIT 1',
+      [value.newUsername, id]
+    );
 
-    if (existing) {
+    if (existing.rowCount > 0) {
       return res.status(400).json({ message: 'Username is already taken' });
     }
 
-    // Update
-    await db.collection('users').updateOne(
-      { id },
-      { $set: { username: value.newUsername } }
+    await db.query(
+      'UPDATE users SET username = $1, updated_at = NOW() WHERE id = $2',
+      [value.newUsername, id]
     );
 
     res.json({ message: 'Username updated successfully' });

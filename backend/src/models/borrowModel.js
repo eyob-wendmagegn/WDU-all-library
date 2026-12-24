@@ -1,518 +1,367 @@
+// models/borrowModel.js
+import { isValidUUID, mapBorrow } from '../utils/mappers.js';
 
-import { ObjectId } from 'mongodb';
-
-/**
- * Borrow Model
- * Contains all database queries for borrow operations
- */
 export class BorrowModel {
   constructor(db) {
     this.db = db;
-    this.collection = db.collection('borrows');
   }
 
-  /**
-   * Helper – calculate fine based on user type
-   */
   calculateFine(dueDate, userType = 'student') {
     const now = new Date();
     const due = new Date(dueDate);
     const msDiff = now - due;
-    
-    if (msDiff <= 0) return 0; // Not overdue yet
+    if (msDiff <= 0) return 0;
 
     const daysLate = Math.ceil(msDiff / (1000 * 60 * 60 * 24));
-    
-    // Teacher: 2 days grace period, then 10 ETB per day
-    if (userType === 'teacher') {
-      const daysAfterGrace = Math.max(0, daysLate - 2);
-      return daysAfterGrace * 10;
-    }
-    
-    // Student: 1 day grace period, then 10 ETB per day
-    if (userType === 'student') {
-      const daysAfterGrace = Math.max(0, daysLate - 1);
-      return daysAfterGrace * 10;
-    }
-    
-    // Other user types: immediate fine
+    if (userType === 'teacher') return Math.max(0, daysLate - 2) * 10;
+    if (userType === 'student') return Math.max(0, daysLate - 1) * 10;
     return daysLate * 10;
   }
 
-  /**
-   * Find borrow by ObjectId
-   */
   async findById(id) {
-    if (!ObjectId.isValid(id)) return null;
-    return await this.collection.findOne({ _id: new ObjectId(id) });
+    if (!isValidUUID(id)) return null;
+    const res = await this.db.query('SELECT * FROM borrows WHERE _id = $1 LIMIT 1', [id]);
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Find pending borrow request by ID
-   */
   async findPendingById(borrowId) {
-    if (!ObjectId.isValid(borrowId)) return null;
-    return await this.collection.findOne({
-      _id: new ObjectId(borrowId),
-      status: 'pending'
-    });
+    if (!isValidUUID(borrowId)) return null;
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE _id = $1 AND status = 'pending' LIMIT 1`,
+      [borrowId]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Find active borrow for user
-   */
   async findActiveBorrow(userId) {
-    return await this.collection.findOne({
-      userId,
-      status: 'borrowed',
-      returnedAt: null,
-    });
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND status = 'borrowed' AND returned_at IS NULL LIMIT 1`,
+      [userId]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Find borrow by user and book
-   */
   async findByUserAndBook(userId, bookId, status = 'borrowed') {
-    return await this.collection.findOne({
-      userId,
-      bookId,
-      status,
-      returnedAt: null,
-    });
+    const res = await this.db.query(
+      'SELECT * FROM borrows WHERE user_id = $1 AND book_id = $2 AND status = $3 AND returned_at IS NULL LIMIT 1',
+      [userId, bookId, status]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Check if user has pending, approved or active borrow
-   */
   async hasActiveBorrow(userId) {
-    return await this.collection.findOne({
-      userId,
-      status: { $in: ['pending', 'approved', 'borrowed'] },
-      returnedAt: null,
-    });
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND status IN ('pending', 'approved', 'borrowed') AND returned_at IS NULL LIMIT 1`,
+      [userId]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Check rejected requests within time limit
-   */
   async findRecentRejected(userId, bookId, hoursLimit = 24) {
     const timeLimit = new Date();
     timeLimit.setHours(timeLimit.getHours() - hoursLimit);
-
-    return await this.collection.findOne({
-      userId,
-      bookId,
-      status: 'rejected',
-      approvedAt: { $gte: timeLimit }
-    });
+    const res = await this.db.query(
+      `SELECT * FROM borrows
+       WHERE user_id = $1 AND book_id = $2 AND status = 'rejected' AND approved_at >= $3
+       ORDER BY approved_at DESC LIMIT 1`,
+      [userId, bookId, timeLimit]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Create borrow request
-   */
   async createRequest(borrowData) {
-    const borrowRequest = {
-      ...borrowData,
-      requestedAt: new Date(),
-      status: 'pending',
-      borrowedAt: null,
-      returnedAt: null,
-      fine: 0,
-      approvedBy: null,
-      approvedAt: null,
-      rejectionReason: null,
-    };
-
-    const result = await this.collection.insertOne(borrowRequest);
-    return { ...borrowRequest, _id: result.insertedId };
+    const res = await this.db.query(
+      `INSERT INTO borrows (
+         user_id, username, book_id, book_name, book_title, user_type,
+         requested_at, due_date, status, borrowed_at, returned_at, fine,
+         approved_by, approved_at, rejection_reason, requested_by, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, 'pending', NULL, NULL, 0, NULL, NULL, NULL, $8, NOW(), NOW())
+       RETURNING *`,
+      [
+        borrowData.userId,
+        borrowData.username,
+        borrowData.bookId,
+        borrowData.bookName,
+        borrowData.bookTitle,
+        borrowData.userType || 'student',
+        new Date(borrowData.dueDate),
+        borrowData.requestedBy || borrowData.userId,
+      ]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Create direct borrow (librarian)
-   */
   async createDirectBorrow(borrowData, approvedById) {
-    const borrowRecord = {
-      ...borrowData,
-      borrowedAt: new Date(),
-      returnedAt: null,
-      fine: 0,
-      status: 'borrowed',
-      approvedBy: approvedById,
-      approvedAt: new Date(),
-    };
-
-    const result = await this.collection.insertOne(borrowRecord);
-    return { ...borrowRecord, _id: result.insertedId };
+    const res = await this.db.query(
+      `INSERT INTO borrows (
+         user_id, username, book_id, book_name, book_title, user_type,
+         borrowed_at, due_date, returned_at, fine, status,
+         approved_by, approved_at, requested_by, requested_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, NULL, 0, 'borrowed', $8, NOW(), $8, NOW(), NOW(), NOW())
+       RETURNING *`,
+      [
+        borrowData.userId,
+        borrowData.username,
+        borrowData.bookId,
+        borrowData.bookName,
+        borrowData.bookTitle,
+        borrowData.userType || 'student',
+        new Date(borrowData.dueDate),
+        approvedById,
+      ]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Approve borrow request - transitions to 'approved'
-   */
   async approveRequest(borrowId, approvedById) {
-    const result = await this.collection.updateOne(
-      { _id: new ObjectId(borrowId) },
-      {
-        $set: {
-          status: 'approved',
-          approvedBy: approvedById,
-          approvedAt: new Date(),
-        },
-      }
+    if (!isValidUUID(borrowId)) return { matchedCount: 0, modifiedCount: 0, success: false };
+    const res = await this.db.query(
+      `UPDATE borrows SET status = 'approved', approved_by = $1, approved_at = NOW(), updated_at = NOW() WHERE _id = $2`,
+      [approvedById, borrowId]
     );
-
-    return {
-      matchedCount: result.matchedCount,
-      modifiedCount: result.modifiedCount,
-      success: result.matchedCount > 0
-    };
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Confirm Borrow (Student action)
-   */
   async confirmBorrow(borrowId, userId) {
-    const borrow = await this.collection.findOne({
-      _id: new ObjectId(borrowId),
-      userId: userId,
-      status: 'approved'
-    });
-
-    if (!borrow) return { success: false, error: 'Approved request not found' };
-
-    const result = await this.collection.updateOne(
-      { _id: borrow._id },
-      {
-        $set: {
-          status: 'borrowed',
-          borrowedAt: new Date(),
-        },
-      }
+    if (!isValidUUID(borrowId)) return { success: false, error: 'Approved request not found' };
+    const res = await this.db.query(
+      `UPDATE borrows
+       SET status = 'borrowed', borrowed_at = NOW(), updated_at = NOW()
+       WHERE _id = $1 AND user_id = $2 AND status = 'approved'
+       RETURNING *`,
+      [borrowId, userId]
     );
-
-    return {
-      success: result.modifiedCount > 0,
-      borrow
-    };
+    if (res.rowCount === 0) return { success: false, error: 'Approved request not found' };
+    return { success: true, borrow: mapBorrow(res.rows[0]) };
   }
 
-  /**
-   * Reject borrow request
-   */
   async rejectRequest(borrowId, approvedById, reason = 'Request rejected') {
-    const result = await this.collection.updateOne(
-      { _id: new ObjectId(borrowId) },
-      {
-        $set: {
-          status: 'rejected',
-          approvedBy: approvedById,
-          approvedAt: new Date(),
-          rejectionReason: reason,
-        },
-      }
+    if (!isValidUUID(borrowId)) return { matchedCount: 0, modifiedCount: 0, success: false };
+    const res = await this.db.query(
+      `UPDATE borrows
+       SET status = 'rejected', approved_by = $1, approved_at = NOW(), rejection_reason = $2, updated_at = NOW()
+       WHERE _id = $3`,
+      [approvedById, reason, borrowId]
     );
-
-    return {
-      matchedCount: result.matchedCount,
-      modifiedCount: result.modifiedCount,
-      success: result.matchedCount > 0
-    };
+    return { matchedCount: res.rowCount, modifiedCount: res.rowCount, success: res.rowCount > 0 };
   }
 
-  /**
-   * Return book
-   */
   async returnBook(userId, bookId) {
-    const borrow = await this.collection.findOne({
-      userId,
-      bookId,
-      status: 'borrowed',
-      returnedAt: null,
-    });
-    
+    const findRes = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND book_id = $2 AND status = 'borrowed' AND returned_at IS NULL LIMIT 1`,
+      [userId, bookId]
+    );
+    const borrow = findRes.rows[0];
     if (!borrow) return null;
 
-    const fine = this.calculateFine(borrow.dueDate, borrow.userType);
+    const fine = this.calculateFine(borrow.due_date, borrow.user_type);
     const now = new Date();
+    const updateRes = await this.db.query(
+      `UPDATE borrows SET returned_at = $1, fine = $2, status = 'returned', updated_at = NOW() WHERE _id = $3`,
+      [now, fine, borrow._id]
+    );
+    return {
+      success: updateRes.rowCount > 0,
+      fine,
+      borrow: mapBorrow(borrow),
+      daysLate: Math.ceil((now - new Date(borrow.due_date)) / (1000 * 60 * 60 * 24)),
+      gracePeriod: borrow.user_type === 'teacher' ? 2 : 1,
+    };
+  }
 
-    const result = await this.collection.updateOne(
-      { _id: borrow._id },
-      { 
-        $set: { 
-          returnedAt: now, 
-          fine,
-          status: 'returned' 
-        } 
-      }
+  async deleteBorrow(id) {
+    if (!isValidUUID(id)) return { success: false, error: 'Invalid borrow ID format' };
+    const findRes = await this.db.query('SELECT * FROM borrows WHERE _id = $1 LIMIT 1', [id]);
+    const borrow = findRes.rows[0];
+    if (!borrow) return { success: false, error: 'Borrow record not found' };
+
+    const delRes = await this.db.query('DELETE FROM borrows WHERE _id = $1', [id]);
+    return {
+      success: delRes.rowCount > 0,
+      returnedCopy: borrow.status === 'borrowed' && !borrow.returned_at,
+      borrow: mapBorrow(borrow),
+    };
+  }
+
+  async getAll({ page = 1, limit = 10, search = '', status, userType }) {
+    const conditions = [];
+    const params = [];
+
+    if (search) {
+      params.push(`%${search}%`);
+      const i = params.length;
+      conditions.push(`(COALESCE(user_id, '') ILIKE $${i} OR username ILIKE $${i} OR COALESCE(book_id, '') ILIKE $${i} OR book_name ILIKE $${i} OR book_title ILIKE $${i})`);
+    }
+    if (status) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (userType) {
+      params.push(userType);
+      conditions.push(`user_type = $${params.length}`);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const offset = (+page - 1) * +limit;
+
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM borrows ${where}`, params);
+    const total = countRes.rows[0].total;
+
+    const listRes = await this.db.query(
+      `SELECT * FROM borrows ${where}
+       ORDER BY requested_at DESC NULLS LAST, borrowed_at DESC NULLS LAST
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, +limit, offset]
     );
 
-    return {
-      success: result.modifiedCount > 0,
-      fine,
-      borrow,
-      daysLate: Math.ceil((now - new Date(borrow.dueDate)) / (1000 * 60 * 60 * 24)),
-      gracePeriod: borrow.userType === 'teacher' ? 2 : 1
-    };
-  }
-
-  /**
-   * Delete borrow record
-   */
-  async deleteBorrow(id) {
-    if (!ObjectId.isValid(id)) {
-      return { success: false, error: 'Invalid borrow ID format' };
-    }
-
-    const borrow = await this.collection.findOne({
-      _id: new ObjectId(id)
+    const enriched = listRes.rows.map((r) => {
+      const b = mapBorrow(r);
+      return {
+        ...b,
+        fine: b.status === 'borrowed' ? this.calculateFine(b.dueDate, b.userType) : (b.fine || 0),
+      };
     });
-    
-    if (!borrow) {
-      return { success: false, error: 'Borrow record not found' };
-    }
-
-    const result = await this.collection.deleteOne({ 
-      _id: new ObjectId(id) 
-    });
-
-    return {
-      success: result.deletedCount > 0,
-      returnedCopy: borrow.status === 'borrowed' && !borrow.returnedAt,
-      borrow
-    };
-  }
-
-  /**
-   * Get all borrows with filters
-   */
-  async getAll({ page = 1, limit = 10, search = '', status, userType }) {
-    const query = search
-      ? {
-          $or: [
-            { userId: { $regex: search, $options: 'i' } },
-            { username: { $regex: search, $options: 'i' } },
-            { bookId: { $regex: search, $options: 'i' } },
-            { bookName: { $regex: search, $options: 'i' } },
-            { bookTitle: { $regex: search, $options: 'i' } },
-          ],
-        }
-      : {};
-
-    if (status) query.status = status;
-    if (userType) query.userType = userType;
-
-    const borrows = await this.collection
-      .find(query)
-      .sort({ requestedAt: -1, borrowedAt: -1 })
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    // Add live fine for borrowed records
-    const enriched = borrows.map(b => ({
-      ...b,
-      fine: b.status === 'borrowed' ? this.calculateFine(b.dueDate, b.userType) : (b.fine || 0),
-    }));
-
-    const total = await this.collection.countDocuments(query);
 
     return {
       borrows: enriched,
       total,
       page: +page,
       limit: +limit,
-      totalPages: Math.ceil(total / +limit)
+      totalPages: Math.ceil(total / +limit),
     };
   }
 
-  /**
-   * Get user's active borrow
-   */
   async getUserActiveBorrow(userId, username) {
-    return await this.collection.findOne({
-      userId,
-      username,
-      status: 'borrowed',
-      returnedAt: null,
-    });
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND username = $2 AND status = 'borrowed' AND returned_at IS NULL LIMIT 1`,
+      [userId, username]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Get user's pending or approved request
-   */
   async getUserPendingRequest(userId, username) {
-    return await this.collection.findOne({
-      userId,
-      username,
-      status: { $in: ['pending', 'approved'] },
-      returnedAt: null,
-    });
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND username = $2 AND status IN ('pending', 'approved') AND returned_at IS NULL LIMIT 1`,
+      [userId, username]
+    );
+    return mapBorrow(res.rows[0]);
   }
 
-  /**
-   * Get user's requests (pending, approved and rejected)
-   */
   async getUserRequests(userId) {
-    return await this.collection
-      .find({ 
-        userId,
-        $or: [
-          { status: 'pending' },
-          { status: 'approved' },
-          { status: 'rejected' }
-        ]
-      })
-      .sort({ requestedAt: -1 })
-      .toArray();
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE user_id = $1 AND status IN ('pending', 'approved', 'rejected') ORDER BY requested_at DESC NULLS LAST`,
+      [userId]
+    );
+    return res.rows.map(mapBorrow);
   }
 
-  /**
-   * Get user's borrow history
-   */
   async getUserHistory(userId, limit = 10) {
-    return await this.collection
-      .find({ userId })
-      .sort({ borrowedAt: -1 })
-      .limit(limit)
-      .toArray();
+    const res = await this.db.query(
+      'SELECT * FROM borrows WHERE user_id = $1 ORDER BY borrowed_at DESC NULLS LAST LIMIT $2',
+      [userId, limit]
+    );
+    return res.rows.map(mapBorrow);
   }
 
-  /**
-   * Get borrow statistics
-   */
   async getStatistics() {
-    const totalBorrows = await this.collection.countDocuments();
-    const activeBorrows = await this.collection.countDocuments({ 
-      status: 'borrowed',
-      returnedAt: null 
-    });
-    const pendingRequests = await this.collection.countDocuments({ 
-      status: 'pending' 
-    });
-    const approvedRequests = await this.collection.countDocuments({ 
-        status: 'approved' 
-    });
-    const returnedBooks = await this.collection.countDocuments({ 
-      status: 'returned' 
-    });
-    
-    const totalFines = await this.collection.aggregate([
-      { $match: { fine: { $gt: 0 } } },
-      { $group: { _id: null, total: { $sum: '$fine' } } }
-    ]).toArray();
-
-    const byUserType = await this.collection.aggregate([
-      { $group: { _id: '$userType', count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
-
-    const byStatus = await this.collection.aggregate([
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
+    const [
+      totalRes,
+      activeRes,
+      pendingRes,
+      approvedRes,
+      returnedRes,
+      finesRes,
+      byUserTypeRes,
+      byStatusRes,
+    ] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM borrows'),
+      this.db.query(`SELECT COUNT(*)::int AS count FROM borrows WHERE status = 'borrowed' AND returned_at IS NULL`),
+      this.db.query(`SELECT COUNT(*)::int AS count FROM borrows WHERE status = 'pending'`),
+      this.db.query(`SELECT COUNT(*)::int AS count FROM borrows WHERE status = 'approved'`),
+      this.db.query(`SELECT COUNT(*)::int AS count FROM borrows WHERE status = 'returned'`),
+      this.db.query('SELECT COALESCE(SUM(fine), 0)::float AS total FROM borrows WHERE fine > 0'),
+      this.db.query('SELECT user_type AS _id, COUNT(*)::int AS count FROM borrows GROUP BY user_type ORDER BY count DESC'),
+      this.db.query('SELECT status AS _id, COUNT(*)::int AS count FROM borrows GROUP BY status ORDER BY count DESC'),
+    ]);
 
     return {
-      totalBorrows,
-      activeBorrows,
-      pendingRequests,
-      approvedRequests,
-      returnedBooks,
-      totalFines: totalFines[0]?.total || 0,
-      byUserType,
-      byStatus,
-      lastUpdated: new Date()
+      totalBorrows: totalRes.rows[0].count,
+      activeBorrows: activeRes.rows[0].count,
+      pendingRequests: pendingRes.rows[0].count,
+      approvedRequests: approvedRes.rows[0].count,
+      returnedBooks: returnedRes.rows[0].count,
+      totalFines: Number(finesRes.rows[0].total || 0),
+      byUserType: byUserTypeRes.rows,
+      byStatus: byStatusRes.rows,
+      lastUpdated: new Date(),
     };
   }
 
-  /**
-   * Get overdue borrows
-   */
   async getOverdueBorrows() {
     const now = new Date();
-    const borrows = await this.collection
-      .find({
-        status: 'borrowed',
-        returnedAt: null,
-        dueDate: { $lt: now }
-      })
-      .toArray();
-
-    // Calculate fines for each overdue borrow
-    const overdue = borrows.map(b => ({
-      ...b,
-      fine: this.calculateFine(b.dueDate, b.userType),
-      daysOverdue: Math.ceil((now - new Date(b.dueDate)) / (1000 * 60 * 60 * 24))
-    }));
-
-    return overdue;
+    const res = await this.db.query(
+      `SELECT * FROM borrows WHERE status = 'borrowed' AND returned_at IS NULL AND due_date < $1`,
+      [now]
+    );
+    return res.rows.map((r) => {
+      const b = mapBorrow(r);
+      return {
+        ...b,
+        fine: this.calculateFine(b.dueDate, b.userType),
+        daysOverdue: Math.ceil((now - new Date(b.dueDate)) / (1000 * 60 * 60 * 24)),
+      };
+    });
   }
 
-  /**
-   * Get borrows by date range
-   */
   async getBorrowsByDateRange(startDate, endDate, page = 1, limit = 10) {
-    const query = {
-      borrowedAt: {
-        $gte: new Date(startDate),
-        $lte: new Date(endDate)
-      }
-    };
-
-    const borrows = await this.collection
-      .find(query)
-      .skip((+page - 1) * +limit)
-      .limit(+limit)
-      .toArray();
-
-    const total = await this.collection.countDocuments(query);
-
+    const offset = (+page - 1) * +limit;
+    const countRes = await this.db.query(
+      'SELECT COUNT(*)::int AS total FROM borrows WHERE borrowed_at >= $1 AND borrowed_at <= $2',
+      [new Date(startDate), new Date(endDate)]
+    );
+    const listRes = await this.db.query(
+      'SELECT * FROM borrows WHERE borrowed_at >= $1 AND borrowed_at <= $2 ORDER BY borrowed_at DESC LIMIT $3 OFFSET $4',
+      [new Date(startDate), new Date(endDate), +limit, offset]
+    );
     return {
-      borrows,
-      total,
+      borrows: listRes.rows.map(mapBorrow),
+      total: countRes.rows[0].total,
       page: +page,
-      limit: +limit
+      limit: +limit,
     };
   }
 
-  /**
-   * Get top borrowers
-   */
   async getTopBorrowers(limit = 10) {
-    const topBorrowers = await this.collection.aggregate([
-      { $group: { 
-        _id: { userId: '$userId', username: '$username' },
-        totalBorrows: { $sum: 1 },
-        totalFines: { $sum: '$fine' }
-      }},
-      { $sort: { totalBorrows: -1 } },
-      { $limit: limit }
-    ]).toArray();
-
-    return topBorrowers;
+    const res = await this.db.query(
+      `SELECT user_id, username, COUNT(*)::int AS "totalBorrows", COALESCE(SUM(fine), 0)::float AS "totalFines"
+       FROM borrows
+       GROUP BY user_id, username
+       ORDER BY "totalBorrows" DESC
+       LIMIT $1`,
+      [limit]
+    );
+    return res.rows.map((r) => ({
+      _id: { userId: r.user_id, username: r.username },
+      totalBorrows: r.totalBorrows,
+      totalFines: Number(r.totalFines || 0),
+    }));
   }
 
-  /**
-   * Get fine policy for user type
-   */
   getFinePolicy(userType) {
     return {
       userType: userType || 'student',
       gracePeriod: userType === 'teacher' ? 2 : 1,
       finePerDay: 10,
-      description: userType === 'teacher' 
-        ? '2 days grace period, then 10 ETB per day' 
-        : '1 day grace period, then 10 ETB per day'
+      description:
+        userType === 'teacher'
+          ? '2 days grace period, then 10 ETB per day'
+          : '1 day grace period, then 10 ETB per day',
     };
   }
 }
 
-/**
- * Initialize and export the BorrowModel instance
- */
 export function initBorrowModel(db) {
   return new BorrowModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default BorrowModel;

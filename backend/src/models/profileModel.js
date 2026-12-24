@@ -1,186 +1,111 @@
 // models/profileModel.js
+import { mapProfile } from '../utils/mappers.js';
 
-/**
- * Profile Model
- * Contains all database queries for profile operations
- * This follows the same structure as your existing code
- */
 export class ProfileModel {
   constructor(db) {
     this.db = db;
-    this.profilesCollection = db.collection('profiles');
-    this.usersCollection = db.collection('users');
   }
 
-  /**
-   * Get user profile
-   */
   async getProfile(userId) {
-    // First try to find user by id
-    let user = await this.usersCollection.findOne({ id: userId });
-    
-    // If not found by id, try by username
+    let userRes = await this.db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    let user = userRes.rows[0];
     if (!user) {
-      user = await this.usersCollection.findOne({ username: userId });
+      userRes = await this.db.query('SELECT * FROM users WHERE username = $1 LIMIT 1', [userId]);
+      user = userRes.rows[0];
     }
-    
-    if (!user) {
-      throw new Error('User not found');
-    }
-    
-    // Extract user name and initial
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+    if (!user) throw new Error('User not found');
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Check for saved profile
-    const profile = await this.profilesCollection.findOne({ userId: user.id });
-    
-    const profileData = {
+
+    const profileRes = await this.db.query('SELECT * FROM profiles WHERE user_id = $1 LIMIT 1', [user.id]);
+    const profile = profileRes.rows[0];
+
+    return {
       userId: user.id,
       username: user.username || 'User',
       name: userName,
-      profileImage: null,
+      profileImage: profile?.profile_image || null,
       defaultInitial,
-      hasCustomImage: false,
+      hasCustomImage: Boolean(profile?.profile_image),
       userRole: user.role || 'user',
       userStatus: user.status || 'active',
-      email: user.email || null
+      email: user.email || null,
     };
-    
-    if (profile && profile.profileImage) {
-      profileData.profileImage = profile.profileImage;
-      profileData.hasCustomImage = true;
-    }
-    
-    return profileData;
   }
 
-  /**
-   * Update profile image
-   */
   async updateProfileImage(userId, profileImage) {
-    if (!profileImage) {
-      throw new Error('Profile image is required');
-    }
-    
-    // Validate image size (4.5MB for base64 ≈ 3.4MB actual image)
+    if (!profileImage) throw new Error('Profile image is required');
+
     const maxBase64Length = 4.5 * 1024 * 1024;
-    
     if (profileImage.length > maxBase64Length) {
       const sizeInMB = (profileImage.length / (1024 * 1024)).toFixed(2);
       throw new Error(`Image is too large (${sizeInMB}MB). Must be less than 3MB. Please choose a smaller image.`);
     }
-    
-    // Validate base64 format
+
     const base64ImageRegex = /^data:image\/(jpeg|jpg|png|gif|webp|bmp|svg\+xml);base64,/i;
     const anyBase64Regex = /^data:[^;]+;base64,/i;
     const pureBase64Regex = /^[A-Za-z0-9+/=]+$/;
-    
+
     let isValidFormat = false;
-    
     if (base64ImageRegex.test(profileImage)) {
       isValidFormat = true;
     } else if (anyBase64Regex.test(profileImage)) {
-      // Normalize common formats
       if (profileImage.includes('data:image/jpg;base64,')) {
         profileImage = profileImage.replace('data:image/jpg;base64,', 'data:image/jpeg;base64,');
       }
       isValidFormat = true;
     } else if (pureBase64Regex.test(profileImage.replace(/\s/g, ''))) {
-      // Pure base64 without data URL prefix
       profileImage = 'data:image/png;base64,' + profileImage;
       isValidFormat = true;
     }
-    
+
     if (!isValidFormat) {
       throw new Error('Invalid image format. Please use JPG, PNG, GIF, WEBP, or BMP format.');
     }
-    
-    // Get user info
-    const user = await this.usersCollection.findOne({ id: userId });
-    if (!user) {
-      throw new Error('User not found');
-    }
-    
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+
+    const userRes = await this.db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const user = userRes.rows[0];
+    if (!user) throw new Error('User not found');
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Check if profile exists
-    const existingProfile = await this.profilesCollection.findOne({ userId: user.id });
-    
-    const profileData = {
-      userId: user.id,
-      username: user.username || 'User',
-      name: userName,
-      profileImage: profileImage,
-      defaultInitial,
-      hasCustomImage: true,
-      updatedAt: new Date()
-    };
-    
-    let result;
-    if (existingProfile) {
-      // Update existing profile
-      result = await this.profilesCollection.updateOne(
-        { userId: user.id },
-        { $set: profileData }
-      );
-    } else {
-      // Create new profile
-      profileData.createdAt = new Date();
-      result = await this.profilesCollection.insertOne(profileData);
-    }
-    
+
+    const existingRes = await this.db.query('SELECT 1 FROM profiles WHERE user_id = $1 LIMIT 1', [user.id]);
+    const upsertRes = await this.db.query(
+      `INSERT INTO profiles (user_id, username, name, profile_image, default_initial, has_custom_image, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, TRUE, NOW(), NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET username = EXCLUDED.username,
+           name = EXCLUDED.name,
+           profile_image = EXCLUDED.profile_image,
+           default_initial = EXCLUDED.default_initial,
+           has_custom_image = TRUE,
+           updated_at = NOW()
+       RETURNING *`,
+      [user.id, user.username || 'User', userName, profileImage, defaultInitial]
+    );
+
     return {
       success: true,
-      profile: profileData,
-      operation: existingProfile ? 'updated' : 'created'
+      profile: mapProfile(upsertRes.rows[0]),
+      operation: existingRes.rowCount > 0 ? 'updated' : 'created',
     };
   }
 
-  /**
-   * Remove profile image
-   */
   async removeProfileImage(userId) {
-    // Get user info
-    const user = await this.usersCollection.findOne({ id: userId });
-    if (!user) {
-      throw new Error('User not found');
-    }
-    
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+    const userRes = await this.db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const user = userRes.rows[0];
+    if (!user) throw new Error('User not found');
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Remove profile image
-    const result = await this.profilesCollection.updateOne(
-      { userId: user.id },
-      { 
-        $set: { 
-          profileImage: null,
-          hasCustomImage: false,
-          updatedAt: new Date()
-        }
-      }
+
+    const res = await this.db.query(
+      'UPDATE profiles SET profile_image = NULL, has_custom_image = FALSE, updated_at = NOW() WHERE user_id = $1',
+      [user.id]
     );
-    
+
     return {
       success: true,
       profile: {
@@ -189,325 +114,201 @@ export class ProfileModel {
         name: userName,
         profileImage: null,
         defaultInitial,
-        hasCustomImage: false
+        hasCustomImage: false,
       },
-      modified: result.modifiedCount > 0
+      modified: res.rowCount > 0,
     };
   }
 
-  /**
-   * Create or update user profile with default data
-   */
   async createOrUpdateProfile(userId) {
-    // Find user
-    const user = await this.usersCollection.findOne({ id: userId });
-    
-    if (!user) {
-      throw new Error('User not found');
-    }
-    
-    let userName = 'User';
-    if (user.name) {
-      userName = user.name.trim();
-    } else if (user.username) {
-      userName = user.username.trim();
-    }
-    
+    const userRes = await this.db.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    const user = userRes.rows[0];
+    if (!user) throw new Error('User not found');
+
+    const userName = user.name ? user.name.trim() : (user.username ? user.username.trim() : 'User');
     const defaultInitial = userName.charAt(0).toUpperCase();
-    
-    // Check if profile already exists
-    const existingProfile = await this.profilesCollection.findOne({ userId: user.id });
-    
-    if (existingProfile) {
-      // Profile exists, return it
-      const profileData = {
-        userId: user.id,
-        username: user.username || 'User',
-        name: userName,
-        profileImage: existingProfile.profileImage || null,
-        defaultInitial,
-        hasCustomImage: existingProfile.profileImage ? true : false,
-        createdAt: existingProfile.createdAt,
-        updatedAt: existingProfile.updatedAt
-      };
-      
+
+    const existingRes = await this.db.query('SELECT * FROM profiles WHERE user_id = $1 LIMIT 1', [user.id]);
+    if (existingRes.rowCount > 0) {
+      const existing = existingRes.rows[0];
       return {
         success: true,
-        profile: profileData,
-        operation: 'existing'
+        profile: {
+          userId: user.id,
+          username: user.username || 'User',
+          name: userName,
+          profileImage: existing.profile_image || null,
+          defaultInitial,
+          hasCustomImage: Boolean(existing.profile_image),
+          createdAt: existing.created_at,
+          updatedAt: existing.updated_at,
+        },
+        operation: 'existing',
       };
     }
-    
-    // Create new profile
-    const profileData = {
-      userId: user.id,
-      username: user.username || 'User',
-      name: userName,
-      profileImage: null,
-      defaultInitial,
-      hasCustomImage: false,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-    
-    const result = await this.profilesCollection.insertOne(profileData);
-    
+
+    const insertRes = await this.db.query(
+      `INSERT INTO profiles (user_id, username, name, profile_image, default_initial, has_custom_image, created_at, updated_at)
+       VALUES ($1, $2, $3, NULL, $4, FALSE, NOW(), NOW())
+       RETURNING *`,
+      [user.id, user.username || 'User', userName, defaultInitial]
+    );
+
     return {
       success: true,
-      profile: { ...profileData, _id: result.insertedId },
-      operation: 'created'
+      profile: mapProfile(insertRes.rows[0]),
+      operation: 'created',
     };
   }
 
-  /**
-   * Get profile by user ID
-   */
   async getProfileByUserId(userId) {
-    return await this.profilesCollection.findOne({ userId });
+    const res = await this.db.query('SELECT * FROM profiles WHERE user_id = $1 LIMIT 1', [userId]);
+    return mapProfile(res.rows[0]);
   }
 
-  /**
-   * Get multiple profiles by user IDs
-   */
   async getProfilesByUserIds(userIds) {
-    const profiles = await this.profilesCollection
-      .find({ userId: { $in: userIds } })
-      .toArray();
-    
-    // Get user info for profiles
-    const users = await this.usersCollection
-      .find({ id: { $in: userIds } })
-      .project({ id: 1, name: 1, username: 1, role: 1 })
-      .toArray();
-    
+    if (!userIds || userIds.length === 0) return [];
+    const [profilesRes, usersRes] = await Promise.all([
+      this.db.query('SELECT * FROM profiles WHERE user_id = ANY($1::text[])', [userIds]),
+      this.db.query('SELECT id, name, username, role FROM users WHERE id = ANY($1::text[])', [userIds]),
+    ]);
+
     const userMap = {};
-    users.forEach(user => {
-      userMap[user.id] = {
-        name: user.name || user.username || 'User',
-        username: user.username,
-        role: user.role
-      };
+    usersRes.rows.forEach((u) => {
+      userMap[u.id] = { name: u.name || u.username || 'User', username: u.username, role: u.role };
     });
-    
-    // Combine profile and user data
-    const enrichedProfiles = userIds.map(userId => {
-      const profile = profiles.find(p => p.userId === userId);
-      const userInfo = userMap[userId] || { name: 'User', username: userId, role: 'user' };
-      
-      let profileImage = null;
-      let hasCustomImage = false;
-      let defaultInitial = userInfo.name.charAt(0).toUpperCase();
-      
-      if (profile && profile.profileImage) {
-        profileImage = profile.profileImage;
-        hasCustomImage = true;
-      }
-      
+
+    return userIds.map((uid) => {
+      const profile = profilesRes.rows.find((p) => p.user_id === uid);
+      const userInfo = userMap[uid] || { name: 'User', username: uid, role: 'user' };
       return {
-        userId,
+        userId: uid,
         username: userInfo.username,
         name: userInfo.name,
         role: userInfo.role,
-        profileImage,
-        defaultInitial,
-        hasCustomImage
+        profileImage: profile?.profile_image || null,
+        defaultInitial: userInfo.name.charAt(0).toUpperCase(),
+        hasCustomImage: Boolean(profile?.profile_image),
       };
     });
-    
-    return enrichedProfiles;
   }
 
-  /**
-   * Search profiles
-   */
   async searchProfiles(searchTerm, page = 1, limit = 10) {
-    // First search users
-    const userQuery = {
-      $or: [
-        { id: { $regex: searchTerm, $options: 'i' } },
-        { username: { $regex: searchTerm, $options: 'i' } },
-        { name: { $regex: searchTerm, $options: 'i' } },
-        { email: { $regex: searchTerm, $options: 'i' } }
-      ]
-    };
-    
-    const users = await this.usersCollection
-      .find(userQuery)
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .toArray();
-    
-    const userIds = users.map(user => user.id);
-    
-    // Get profiles for these users
-    const profiles = await this.profilesCollection
-      .find({ userId: { $in: userIds } })
-      .toArray();
-    
-    const profileMap = {};
-    profiles.forEach(profile => {
-      profileMap[profile.userId] = profile;
-    });
-    
-    // Combine data
-    const enrichedProfiles = users.map(user => {
-      const profile = profileMap[user.id];
-      
-      let userName = 'User';
-      if (user.name) {
-        userName = user.name.trim();
-      } else if (user.username) {
-        userName = user.username.trim();
-      }
-      
-      const defaultInitial = userName.charAt(0).toUpperCase();
-      
+    const params = [`%${searchTerm}%`];
+    const where = `WHERE (u.id ILIKE $1 OR COALESCE(u.username, '') ILIKE $1 OR u.name ILIKE $1 OR COALESCE(u.email, '') ILIKE $1)`;
+    const offset = (page - 1) * limit;
+
+    const countRes = await this.db.query(`SELECT COUNT(*)::int AS total FROM users u ${where}`, params);
+    const listRes = await this.db.query(
+      `SELECT u.id, u.username, u.name, u.email, u.role, u.status, u.created_at,
+              p.profile_image, p.created_at AS profile_created_at
+       FROM users u
+       LEFT JOIN profiles p ON p.user_id = u.id
+       ${where}
+       ORDER BY u.created_at DESC
+       LIMIT $2 OFFSET $3`,
+      [...params, limit, offset]
+    );
+
+    const profiles = listRes.rows.map((u) => {
+      const userName = u.name ? u.name.trim() : (u.username ? u.username.trim() : 'User');
       return {
-        userId: user.id,
-        username: user.username || 'User',
+        userId: u.id,
+        username: u.username || 'User',
         name: userName,
-        email: user.email || null,
-        role: user.role || 'user',
-        status: user.status || 'active',
-        profileImage: profile?.profileImage || null,
-        defaultInitial,
-        hasCustomImage: profile?.profileImage ? true : false,
-        createdAt: user.createdAt,
-        profileCreatedAt: profile?.createdAt
+        email: u.email || null,
+        role: u.role || 'user',
+        status: u.status || 'active',
+        profileImage: u.profile_image || null,
+        defaultInitial: userName.charAt(0).toUpperCase(),
+        hasCustomImage: Boolean(u.profile_image),
+        createdAt: u.created_at,
+        profileCreatedAt: u.profile_created_at || null,
       };
     });
-    
-    const total = await this.usersCollection.countDocuments(userQuery);
-    
+
+    const total = countRes.rows[0].total;
     return {
-      profiles: enrichedProfiles,
+      profiles,
       total,
       page,
       limit,
-      totalPages: Math.ceil(total / limit)
+      totalPages: Math.ceil(total / limit),
     };
   }
 
-  /**
-   * Update profile information
-   */
   async updateProfileInfo(userId, updateData) {
     const allowedFields = ['name', 'email', 'bio', 'phone', 'address'];
-    const filteredUpdate = {};
-    
-    // Only allow specific fields to be updated
-    Object.keys(updateData).forEach(key => {
-      if (allowedFields.includes(key) && updateData[key] !== undefined) {
-        filteredUpdate[key] = updateData[key];
-      }
-    });
-    
-    if (Object.keys(filteredUpdate).length === 0) {
-      throw new Error('No valid fields to update');
+    const filtered = {};
+    for (const key of allowedFields) {
+      if (updateData[key] !== undefined) filtered[key] = updateData[key];
     }
-    
-    filteredUpdate.updatedAt = new Date();
-    
-    const result = await this.profilesCollection.updateOne(
-      { userId },
-      { $set: filteredUpdate },
-      { upsert: true }
+    if (Object.keys(filtered).length === 0) throw new Error('No valid fields to update');
+
+    const res = await this.db.query(
+      `INSERT INTO profiles (user_id, name, email, bio, phone, address, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET name = COALESCE(EXCLUDED.name, profiles.name),
+           email = COALESCE(EXCLUDED.email, profiles.email),
+           bio = COALESCE(EXCLUDED.bio, profiles.bio),
+           phone = COALESCE(EXCLUDED.phone, profiles.phone),
+           address = COALESCE(EXCLUDED.address, profiles.address),
+           updated_at = NOW()`,
+      [userId, filtered.name ?? null, filtered.email ?? null, filtered.bio ?? null, filtered.phone ?? null, filtered.address ?? null]
     );
-    
-    return {
-      success: result.modifiedCount > 0 || result.upsertedCount > 0,
-      operation: result.upsertedCount > 0 ? 'created' : 'updated',
-      modifiedCount: result.modifiedCount
-    };
+
+    return { success: res.rowCount > 0, operation: 'upserted', modifiedCount: res.rowCount };
   }
 
-  /**
-   * Get profile statistics
-   */
   async getProfileStatistics() {
-    const totalProfiles = await this.profilesCollection.countDocuments();
-    const profilesWithImages = await this.profilesCollection.countDocuments({ 
-      profileImage: { $ne: null } 
-    });
-    
-    const byRole = await this.usersCollection.aggregate([
-      { $lookup: {
-        from: 'profiles',
-        localField: 'id',
-        foreignField: 'userId',
-        as: 'profile'
-      }},
-      { $project: {
-        role: 1,
-        hasProfile: { $cond: [{ $gt: [{ $size: '$profile' }, 0] }, true, false] },
-        hasImage: { $cond: [{ $gt: [{ $size: { $filter: { input: '$profile', as: 'p', cond: { $ne: ['$$p.profileImage', null] } } } }, 0] }, true, false] }
-      }},
-      { $group: {
-        _id: '$role',
-        totalUsers: { $sum: 1 },
-        withProfile: { $sum: { $cond: ['$hasProfile', 1, 0] } },
-        withImage: { $sum: { $cond: ['$hasImage', 1, 0] } }
-      }},
-      { $sort: { totalUsers: -1 } }
-    ]).toArray();
-    
-    const recentProfiles = await this.profilesCollection
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .toArray();
-    
+    const [totalRes, withImagesRes, byRoleRes, recentRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM profiles'),
+      this.db.query('SELECT COUNT(*)::int AS count FROM profiles WHERE profile_image IS NOT NULL'),
+      this.db.query(
+        `SELECT u.role AS _id,
+                COUNT(u.id)::int AS "totalUsers",
+                COUNT(p.user_id)::int AS "withProfile",
+                SUM(CASE WHEN p.profile_image IS NOT NULL THEN 1 ELSE 0 END)::int AS "withImage"
+         FROM users u
+         LEFT JOIN profiles p ON p.user_id = u.id
+         GROUP BY u.role
+         ORDER BY "totalUsers" DESC`
+      ),
+      this.db.query('SELECT * FROM profiles ORDER BY created_at DESC LIMIT 5'),
+    ]);
+
+    const totalProfiles = totalRes.rows[0].count;
+    const profilesWithImages = withImagesRes.rows[0].count;
+
     return {
       totalProfiles,
       profilesWithImages,
       profilesWithoutImages: totalProfiles - profilesWithImages,
-      byRole,
-      recentProfiles,
-      lastUpdated: new Date()
+      byRole: byRoleRes.rows,
+      recentProfiles: recentRes.rows.map(mapProfile),
+      lastUpdated: new Date(),
     };
   }
 
-  /**
-   * Delete profile
-   */
   async deleteProfile(userId) {
-    const result = await this.profilesCollection.deleteOne({ userId });
-    
-    return {
-      success: result.deletedCount > 0,
-      deletedCount: result.deletedCount
-    };
+    const res = await this.db.query('DELETE FROM profiles WHERE user_id = $1', [userId]);
+    return { success: res.rowCount > 0, deletedCount: res.rowCount };
   }
 
-  /**
-   * Bulk update profiles
-   */
   async bulkUpdateProfiles(updates) {
-    const bulkOperations = updates.map(update => ({
-      updateOne: {
-        filter: { userId: update.userId },
-        update: { $set: update.data },
-        upsert: true
-      }
-    }));
-    
-    if (bulkOperations.length === 0) {
-      return { modifiedCount: 0, upsertedCount: 0 };
+    if (!updates || updates.length === 0) return { modifiedCount: 0, upsertedCount: 0 };
+    let count = 0;
+    for (const update of updates) {
+      const res = await this.updateProfileInfo(update.userId, update.data);
+      count += res.modifiedCount;
     }
-    
-    const result = await this.profilesCollection.bulkWrite(bulkOperations);
-    return result;
+    return { modifiedCount: count, upsertedCount: 0 };
   }
 }
 
-/**
- * Initialize and export the ProfileModel instance
- */
 export function initProfileModel(db) {
   return new ProfileModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default ProfileModel;

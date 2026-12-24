@@ -1,32 +1,61 @@
 // models/dashboardModel.js
+import { getCurrentISOWeek } from '../utils/mappers.js';
 
-/**
- * Dashboard Model
- * Contains all database queries for dashboard statistics
- * This follows the same structure as your existing code
- */
+const ALLOWED_TABLES = new Set([
+  'users',
+  'books',
+  'borrows',
+  'news',
+  'reports',
+  'payments',
+  'comments',
+  'profiles',
+  'translations',
+  'telegram_links',
+  'telegram_analytics',
+]);
+
+function assertValidTable(name) {
+  if (!ALLOWED_TABLES.has(name)) {
+    throw new Error(`Invalid table name: ${name}`);
+  }
+  return name;
+}
+
+function assertValidIdentifier(name) {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+    throw new Error(`Invalid column identifier: ${name}`);
+  }
+  return name;
+}
+
+const COLUMN_ALIASES = {
+  createdAt: 'created_at',
+  updatedAt: 'updated_at',
+  borrowedAt: 'borrowed_at',
+  returnedAt: 'returned_at',
+  requestedAt: 'requested_at',
+  dueDate: 'due_date',
+  userId: 'user_id',
+  bookId: 'book_id',
+  userType: 'user_type',
+  addedBy: 'added_by',
+  readByAdmin: 'read_by_admin',
+};
+
+function toCol(field) {
+  return COLUMN_ALIASES[field] || assertValidIdentifier(field);
+}
+
 export class DashboardModel {
   constructor(db) {
     this.db = db;
   }
 
-  /**
-   * Helper: Get current week number
-   */
   getCurrentWeek() {
-    Date.prototype.getWeek = function () {
-      const date = new Date(this.getTime());
-      date.setHours(0, 0, 0, 0);
-      date.setDate(date.getDate() + 3 - (date.getDay() + 6) % 7);
-      const week1 = new Date(date.getFullYear(), 0, 4);
-      return 1 + Math.round(((date - week1) / 86400000 - 3 + (week1.getDay() + 6) % 7) / 7);
-    };
-    return new Date().getWeek();
+    return getCurrentISOWeek();
   }
 
-  /**
-   * Helper: Calculate fine (10 ETB per day after due)
-   */
   calculateFine(dueDate) {
     const now = new Date();
     const due = new Date(dueDate);
@@ -35,428 +64,282 @@ export class DashboardModel {
     return daysLate * 10;
   }
 
-  // ==================== ADMIN METHODS ====================
-
-  /**
-   * Get total books count
-   */
   async getTotalBooks() {
-    return await this.db.collection('books').countDocuments();
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM books');
+    return res.rows[0].count;
   }
 
-  /**
-   * Get user counts by status
-   */
   async getUserCountsByStatus() {
-    const activeUsers = await this.db.collection('users').countDocuments({ status: 'active' });
-    const deactiveUsers = await this.db.collection('users').countDocuments({ status: 'deactive' });
-    const totalUsers = await this.db.collection('users').countDocuments();
-    
+    const [activeRes, deactiveRes, totalRes] = await Promise.all([
+      this.db.query(`SELECT COUNT(*)::int AS count FROM users WHERE status = 'active'`),
+      this.db.query(`SELECT COUNT(*)::int AS count FROM users WHERE status = 'deactive'`),
+      this.db.query('SELECT COUNT(*)::int AS count FROM users'),
+    ]);
     return {
-      totalUsers,
-      activeUsers,
-      deactiveUsers
+      totalUsers: totalRes.rows[0].count,
+      activeUsers: activeRes.rows[0].count,
+      deactiveUsers: deactiveRes.rows[0].count,
     };
   }
 
-  /**
-   * Get total news posts
-   */
   async getTotalPosts() {
-    return await this.db.collection('news').countDocuments();
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM news');
+    return res.rows[0].count;
   }
 
-  /**
-   * Get total reports
-   */
   async getTotalReports() {
-    return await this.db.collection('reports').countDocuments();
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM reports');
+    return res.rows[0].count;
   }
 
-  /**
-   * Get user growth by week for last 6 weeks
-   */
   async getUserGrowth(sixWeeksAgo) {
-    return await this.db.collection('users').aggregate([
-      { $match: { createdAt: { $gte: sixWeeksAgo } } },
-      { 
-        $group: { 
-          _id: { 
-            $week: { 
-              date: '$createdAt',
-              timezone: 'UTC'
-            } 
-          }, 
-          count: { $sum: 1 } 
-        } 
-      },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT EXTRACT(WEEK FROM created_at AT TIME ZONE 'UTC')::int AS _id, COUNT(*)::int AS count
+       FROM users WHERE created_at >= $1 GROUP BY _id ORDER BY _id ASC`,
+      [sixWeeksAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get post activity for last 4 weeks
-   */
   async getPostActivity(fourWeeksAgo) {
-    return await this.db.collection('news').aggregate([
-      { $match: { createdAt: { $gte: fourWeeksAgo } } },
-      { 
-        $group: { 
-          _id: { 
-            $week: { 
-              date: '$createdAt',
-              timezone: 'UTC'
-            } 
-          }, 
-          count: { $sum: 1 } 
-        } 
-      },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT EXTRACT(WEEK FROM created_at AT TIME ZONE 'UTC')::int AS _id, COUNT(*)::int AS count
+       FROM news WHERE created_at >= $1 GROUP BY _id ORDER BY _id ASC`,
+      [fourWeeksAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get recent users (non-admin)
-   */
   async getRecentUsers(limit = 5) {
-    return await this.db.collection('users')
-      .find({ role: { $ne: 'admin' } })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .project({ name: 1, username: 1, createdAt: 1, _id: 0 })
-      .toArray();
+    const res = await this.db.query(
+      `SELECT name, username, created_at AS "createdAt"
+       FROM users WHERE role <> 'admin' ORDER BY created_at DESC LIMIT $1`,
+      [limit]
+    );
+    return res.rows;
   }
 
-  // ==================== LIBRARIAN METHODS ====================
-
-  /**
-   * Get borrow counts
-   */
   async getBorrowCounts() {
-    const borrowedBooks = await this.db.collection('borrows').countDocuments({ returnedAt: null });
-    const returnedBooks = await this.db.collection('borrows').countDocuments({ returnedAt: { $ne: null } });
-    
+    const [borrowedRes, returnedRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM borrows WHERE returned_at IS NULL'),
+      this.db.query('SELECT COUNT(*)::int AS count FROM borrows WHERE returned_at IS NOT NULL'),
+    ]);
     return {
-      borrowedBooks,
-      returnedBooks
+      borrowedBooks: borrowedRes.rows[0].count,
+      returnedBooks: returnedRes.rows[0].count,
     };
   }
 
-  /**
-   * Get total fines paid
-   */
   async getTotalFinesPaid() {
-    const result = await this.db.collection('borrows').aggregate([
-      { $match: { returnedAt: { $ne: null }, fine: { $gt: 0 } } },
-      { $group: { _id: null, total: { $sum: '$fine' } } }
-    ]).toArray();
-
-    return result[0]?.total || 0;
+    const res = await this.db.query(
+      `SELECT COALESCE(SUM(fine), 0)::float AS total FROM borrows WHERE returned_at IS NOT NULL AND fine > 0`
+    );
+    return Number(res.rows[0].total || 0);
   }
 
-  /**
-   * Get returns by day for last 7 days
-   */
   async getReturnsByDay(sevenDaysAgo) {
-    return await this.db.collection('borrows').aggregate([
-      { $match: { returnedAt: { $gte: sevenDaysAgo, $ne: null } } },
-      { $group: { _id: { $dayOfWeek: '$returnedAt' }, count: { $sum: 1 } } },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT EXTRACT(DOW FROM returned_at)::int AS _id, COUNT(*)::int AS count
+       FROM borrows WHERE returned_at IS NOT NULL AND returned_at >= $1
+       GROUP BY _id ORDER BY _id ASC`,
+      [sevenDaysAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get books added per day for last 7 days
-   */
   async getBooksAddedPerDay(sevenDaysAgo) {
-    return await this.db.collection('books').aggregate([
-      { $match: { createdAt: { $gte: sevenDaysAgo } } },
-      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, count: { $sum: 1 } } },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS _id, COUNT(*)::int AS count
+       FROM books WHERE created_at >= $1 GROUP BY _id ORDER BY _id ASC`,
+      [sevenDaysAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get borrow trend for last 4 weeks
-   */
   async getBorrowTrend(fourWeeksAgo) {
-    return await this.db.collection('borrows').aggregate([
-      { $match: { borrowedAt: { $gte: fourWeeksAgo } } },
-      { $group: { _id: { $week: { date: '$borrowedAt', timezone: 'UTC' } }, count: { $sum: 1 } } },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT EXTRACT(WEEK FROM borrowed_at AT TIME ZONE 'UTC')::int AS _id, COUNT(*)::int AS count
+       FROM borrows WHERE borrowed_at IS NOT NULL AND borrowed_at >= $1
+       GROUP BY _id ORDER BY _id ASC`,
+      [fourWeeksAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get recent library activity
-   */
   async getRecentLibraryActivity(limit = 5) {
-    return await this.db.collection('borrows')
-      .find({})
-      .sort({ borrowedAt: -1 })
-      .limit(limit)
-      .project({ userId: 1, bookId: 1, borrowedAt: 1, returnedAt: 1, fine: 1, _id: 0 })
-      .toArray();
+    const res = await this.db.query(
+      `SELECT user_id AS "userId", book_id AS "bookId", borrowed_at AS "borrowedAt",
+              returned_at AS "returnedAt", fine::float AS fine
+       FROM borrows ORDER BY borrowed_at DESC NULLS LAST LIMIT $1`,
+      [limit]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get user details by ID
-   */
   async getUserDetails(userId) {
-    return await this.db.collection('users').findOne(
-      { id: userId },
-      { projection: { name: 1 } }
-    );
+    const res = await this.db.query('SELECT name FROM users WHERE id = $1 LIMIT 1', [userId]);
+    return res.rows[0] || null;
   }
 
-  /**
-   * Get book details by ID
-   */
   async getBookDetails(bookId) {
-    return await this.db.collection('books').findOne(
-      { id: bookId },
-      { projection: { title: 1 } }
-    );
+    const res = await this.db.query('SELECT title FROM books WHERE id = $1 LIMIT 1', [bookId]);
+    return res.rows[0] || null;
   }
 
-  // ==================== TEACHER METHODS ====================
-
-  /**
-   * Get teacher's added books count
-   */
   async getTeacherAddedBooksCount(teacherId) {
-    return await this.db.collection('books').countDocuments({ addedBy: teacherId });
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM books WHERE added_by = $1', [teacherId]);
+    return res.rows[0].count;
   }
 
-  /**
-   * Get teacher's borrow counts
-   */
   async getTeacherBorrowCounts(teacherId) {
-    const borrowedBooks = await this.db.collection('borrows').countDocuments({ 
-      userId: teacherId, 
-      returnedAt: null 
-    });
-    
-    const returnedBooks = await this.db.collection('borrows').countDocuments({ 
-      userId: teacherId, 
-      returnedAt: { $ne: null } 
-    });
-    
+    const [borrowedRes, returnedRes] = await Promise.all([
+      this.db.query('SELECT COUNT(*)::int AS count FROM borrows WHERE user_id = $1 AND returned_at IS NULL', [teacherId]),
+      this.db.query('SELECT COUNT(*)::int AS count FROM borrows WHERE user_id = $1 AND returned_at IS NOT NULL', [teacherId]),
+    ]);
     return {
-      borrowedBooks,
-      returnedBooks
+      borrowedBooks: borrowedRes.rows[0].count,
+      returnedBooks: returnedRes.rows[0].count,
     };
   }
 
-  /**
-   * Get teacher's books added per day
-   */
   async getTeacherBooksAddedPerDay(teacherId, sevenDaysAgo) {
-    return await this.db.collection('books').aggregate([
-      { 
-        $match: { 
-          addedBy: teacherId, 
-          createdAt: { $gte: sevenDaysAgo } 
-        } 
-      },
-      { 
-        $group: { 
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, 
-          count: { $sum: 1 } 
-        } 
-      },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS _id, COUNT(*)::int AS count
+       FROM books WHERE added_by = $1 AND created_at >= $2
+       GROUP BY _id ORDER BY _id ASC`,
+      [teacherId, sevenDaysAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get teacher's borrow trend
-   */
   async getTeacherBorrowTrend(teacherId, fourWeeksAgo) {
-    return await this.db.collection('borrows').aggregate([
-      { 
-        $match: { 
-          userId: teacherId, 
-          borrowedAt: { $gte: fourWeeksAgo } 
-        } 
-      },
-      { 
-        $group: { 
-          _id: { $week: { date: '$borrowedAt', timezone: 'UTC' } }, 
-          count: { $sum: 1 } 
-        } 
-      },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT EXTRACT(WEEK FROM borrowed_at AT TIME ZONE 'UTC')::int AS _id, COUNT(*)::int AS count
+       FROM borrows WHERE user_id = $1 AND borrowed_at IS NOT NULL AND borrowed_at >= $2
+       GROUP BY _id ORDER BY _id ASC`,
+      [teacherId, fourWeeksAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get teacher's recent added books
-   */
   async getTeacherRecentAddedBooks(teacherId, limit = 10) {
-    return await this.db.collection('books')
-      .find({ addedBy: teacherId })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .project({ title: 1, createdAt: 1, _id: 0 })
-      .toArray();
+    const res = await this.db.query(
+      'SELECT title, created_at AS "createdAt" FROM books WHERE added_by = $1 ORDER BY created_at DESC LIMIT $2',
+      [teacherId, limit]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get teacher's recent borrows
-   */
   async getTeacherRecentBorrows(teacherId, limit = 10) {
-    return await this.db.collection('borrows')
-      .find({ userId: teacherId })
-      .sort({ borrowedAt: -1 })
-      .limit(limit)
-      .project({ bookId: 1, borrowedAt: 1, returnedAt: 1, _id: 0 })
-      .toArray();
+    const res = await this.db.query(
+      `SELECT book_id AS "bookId", borrowed_at AS "borrowedAt", returned_at AS "returnedAt"
+       FROM borrows WHERE user_id = $1 ORDER BY borrowed_at DESC NULLS LAST LIMIT $2`,
+      [teacherId, limit]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get books by multiple IDs
-   */
   async getBooksByIds(bookIds) {
-    return await this.db.collection('books')
-      .find({ id: { $in: bookIds } })
-      .project({ id: 1, title: 1, _id: 0 })
-      .toArray();
+    if (!bookIds || bookIds.length === 0) return [];
+    const res = await this.db.query(
+      'SELECT id, title FROM books WHERE id = ANY($1::text[])',
+      [bookIds]
+    );
+    return res.rows;
   }
 
-  // ==================== STUDENT METHODS ====================
-
-  /**
-   * Get student's total borrowed books
-   */
   async getStudentTotalBorrowed(studentId) {
-    return await this.db.collection('borrows').countDocuments({ userId: studentId });
+    const res = await this.db.query('SELECT COUNT(*)::int AS count FROM borrows WHERE user_id = $1', [studentId]);
+    return res.rows[0].count;
   }
 
-  /**
-   * Get student's current borrows
-   */
   async getStudentCurrentBorrows(studentId) {
-    return await this.db.collection('borrows')
-      .find({ userId: studentId, returnedAt: null })
-      .sort({ borrowedAt: -1 })
-      .toArray();
+    const res = await this.db.query(
+      'SELECT * FROM borrows WHERE user_id = $1 AND returned_at IS NULL ORDER BY borrowed_at DESC NULLS LAST',
+      [studentId]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get student's borrow history
-   */
   async getStudentBorrowHistory(studentId, limit = 10) {
-    return await this.db.collection('borrows')
-      .find({ userId: studentId })
-      .sort({ borrowedAt: -1 })
-      .limit(limit)
-      .toArray();
+    const res = await this.db.query(
+      'SELECT * FROM borrows WHERE user_id = $1 ORDER BY borrowed_at DESC NULLS LAST LIMIT $2',
+      [studentId, limit]
+    );
+    return res.rows;
   }
 
-  // ==================== COMMON METHODS ====================
-
-  /**
-   * Get all collections counts for admin
-   */
   async getAllCollectionsCount() {
-    const collections = ['users', 'books', 'borrows', 'news', 'reports', 'payments', 'comments'];
+    const tables = ['users', 'books', 'borrows', 'news', 'reports', 'payments', 'comments'];
     const counts = {};
-    
-    for (const collection of collections) {
+    for (const table of tables) {
       try {
-        counts[collection] = await this.db.collection(collection).countDocuments();
-      } catch (error) {
-        counts[collection] = 0; // Collection might not exist
+        const res = await this.db.query(`SELECT COUNT(*)::int AS count FROM ${table}`);
+        counts[table] = res.rows[0].count;
+      } catch {
+        counts[table] = 0;
       }
     }
-    
     return counts;
   }
 
-  /**
-   * Get daily activity for any collection
-   */
   async getDailyActivity(collectionName, dateField, days = 7) {
+    const table = assertValidTable(collectionName);
+    const col = toCol(dateField);
     const daysAgo = new Date();
     daysAgo.setDate(daysAgo.getDate() - days);
-    
-    return await this.db.collection(collectionName).aggregate([
-      { $match: { [dateField]: { $gte: daysAgo } } },
-      { 
-        $group: { 
-          _id: { $dateToString: { format: '%Y-%m-%d', date: `$${dateField}` } }, 
-          count: { $sum: 1 } 
-        } 
-      },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    const res = await this.db.query(
+      `SELECT TO_CHAR(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS _id, COUNT(*)::int AS count
+       FROM ${table} WHERE ${col} >= $1 GROUP BY _id ORDER BY _id ASC`,
+      [daysAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get weekly activity for any collection
-   */
   async getWeeklyActivity(collectionName, dateField, weeks = 4) {
+    const table = assertValidTable(collectionName);
+    const col = toCol(dateField);
     const weeksAgo = new Date();
-    weeksAgo.setDate(weeksAgo.getDate() - (weeks * 7));
-    
-    return await this.db.collection(collectionName).aggregate([
-      { $match: { [dateField]: { $gte: weeksAgo } } },
-      { 
-        $group: { 
-          _id: { $week: { date: `$${dateField}`, timezone: 'UTC' } }, 
-          count: { $sum: 1 } 
-        } 
-      },
-      { $sort: { _id: 1 } }
-    ]).toArray();
+    weeksAgo.setDate(weeksAgo.getDate() - weeks * 7);
+    const res = await this.db.query(
+      `SELECT EXTRACT(WEEK FROM ${col} AT TIME ZONE 'UTC')::int AS _id, COUNT(*)::int AS count
+       FROM ${table} WHERE ${col} >= $1 GROUP BY _id ORDER BY _id ASC`,
+      [weeksAgo]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get top N items from collection
-   */
-  async getTopItems(collectionName, sortField, limit = 10, projection = {}) {
-    return await this.db.collection(collectionName)
-      .find({})
-      .sort({ [sortField]: -1 })
-      .limit(limit)
-      .project(projection)
-      .toArray();
+  async getTopItems(collectionName, sortField, limit = 10) {
+    const table = assertValidTable(collectionName);
+    const col = toCol(sortField);
+    const res = await this.db.query(
+      `SELECT * FROM ${table} ORDER BY ${col} DESC NULLS LAST LIMIT $1`,
+      [limit]
+    );
+    return res.rows;
   }
 
-  /**
-   * Get counts grouped by field
-   */
   async getCountsByField(collectionName, fieldName) {
-    return await this.db.collection(collectionName).aggregate([
-      { $group: { _id: `$${fieldName}`, count: { $sum: 1 } } },
-      { $sort: { count: -1 } }
-    ]).toArray();
+    const table = assertValidTable(collectionName);
+    const col = toCol(fieldName);
+    const res = await this.db.query(
+      `SELECT ${col} AS _id, COUNT(*)::int AS count FROM ${table} GROUP BY _id ORDER BY count DESC`
+    );
+    return res.rows;
   }
 
-  /**
-   * Get recent items with related data
-   */
-  async getRecentWithRelations(mainCollection, lookupCollections, limit = 10) {
-    const recentItems = await this.db.collection(mainCollection)
-      .find({})
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .toArray();
-    
-    // This is a simplified version - in real implementation you'd join data
-    return recentItems;
+  async getRecentWithRelations(mainCollection, _lookupCollections, limit = 10) {
+    const table = assertValidTable(mainCollection);
+    const res = await this.db.query(
+      `SELECT * FROM ${table} ORDER BY created_at DESC LIMIT $1`,
+      [limit]
+    );
+    return res.rows;
   }
 }
 
-/**
- * Initialize and export the DashboardModel instance
- */
 export function initDashboardModel(db) {
   return new DashboardModel(db);
 }
 
-/**
- * Default export for convenience
- */
 export default DashboardModel;
