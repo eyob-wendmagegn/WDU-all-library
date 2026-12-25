@@ -71,7 +71,7 @@ export default function Home() {
   }/telegram`;
 
   const highlights = [
-    { icon: FaBookOpen, value: '10K+', label: 'Books & Resources' },
+    { icon: FaBookOpen, value: '10+', label: 'Books & Resources' },
     { icon: FaLayerGroup, value: '4', label: 'Role-Based Portals' },
     { icon: FaClock, value: '24/7', label: 'Catalog Access' },
     { icon: FaGlobe, value: '2', label: 'Languages (EN / አማ)' },
